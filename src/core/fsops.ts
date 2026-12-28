@@ -1,0 +1,560 @@
+import * as fs from 'node:fs'
+import * as path from 'node:path'
+import type { Provenance, RootConfig, ShareMode, TrashEntry } from '../types'
+import { SkillPanelError } from './errors'
+import {
+  appendVersion,
+  loadStoredVersions,
+  type CommitRollbackResult,
+  type CommitSaveResult,
+  type StoredVersion,
+  type StoreLike,
+  commitRollback,
+  commitSave,
+  recordCurrentVersion
+} from './history'
+import {
+  DISABLED_SKILL_FILE,
+  SKILL_FILE,
+  listBots,
+  makeSkillId,
+  parseSkillId,
+  scanSkills,
+  type ScannedSkill
+} from './scanner'
+import { normalizeSkillName } from './sharing'
+import { normalizeNewlines, serializeSkillFile } from './text'
+
+export const TRASH_STORAGE_KEY = 'sp.trash'
+export const PROVENANCE_PREFIX = 'sp.provenance.'
+
+const DIR_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+const RESERVED_WINDOWS_NAMES = new Set([
+  'con',
+  'prn',
+  'aux',
+  'nul',
+  'com1',
+  'com2',
+  'com3',
+  'com4',
+  'com5',
+  'com6',
+  'com7',
+  'com8',
+  'com9',
+  'lpt1',
+  'lpt2',
+  'lpt3',
+  'lpt4',
+  'lpt5',
+  'lpt6',
+  'lpt7',
+  'lpt8',
+  'lpt9'
+])
+
+export function validateDirName(input: string): string {
+  const dirName = input.trim()
+  if (!DIR_NAME_PATTERN.test(dirName)) {
+    throw new SkillPanelError(
+      'invalid_params',
+      '技能目录名只能包含字母、数字、点、下划线和连字符，以字母或数字开头，最长 64 个字符。'
+    )
+  }
+  if (dirName.endsWith('.')) {
+    throw new SkillPanelError('invalid_params', '技能目录名不能以点结尾。')
+  }
+  const stem = dirName.split('.')[0].toLowerCase()
+  if (RESERVED_WINDOWS_NAMES.has(stem)) {
+    throw new SkillPanelError('invalid_params', `「${dirName}」是 Windows 保留名称，请换一个目录名。`)
+  }
+  return dirName
+}
+
+function normalizeForCompare(target: string): string {
+  const resolved = path.resolve(target)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+export function isInside(root: string, target: string): boolean {
+  const normalizedRoot = normalizeForCompare(root)
+  const normalizedTarget = normalizeForCompare(target)
+  const prefix = normalizedRoot.endsWith(path.sep) ? normalizedRoot : `${normalizedRoot}${path.sep}`
+  return normalizedTarget === normalizedRoot || normalizedTarget.startsWith(prefix)
+}
+
+function assertInside(root: string, target: string, label: string): void {
+  if (!isInside(root, target)) {
+    throw new SkillPanelError('invalid_params', `${label} 不在允许的技能目录内，已拒绝。`)
+  }
+}
+
+function lstatSafe(target: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(target)
+  } catch {
+    return null
+  }
+}
+
+function provenanceKey(skillId: string): string {
+  return `${PROVENANCE_PREFIX}${encodeURIComponent(skillId)}`
+}
+
+function isProvenance(value: unknown): value is Provenance {
+  if (typeof value !== 'object' || value === null) return false
+  const record = value as Record<string, unknown>
+  return (
+    typeof record.fromSkillId === 'string' &&
+    typeof record.fromLabel === 'string' &&
+    (record.mode === 'copy' || record.mode === 'symlink') &&
+    typeof record.at === 'number' &&
+    typeof record.sourceHash === 'string'
+  )
+}
+
+export async function readProvenance(store: StoreLike, skillId: string): Promise<Provenance | undefined> {
+  const raw = await store.get(provenanceKey(skillId))
+  return isProvenance(raw) ? raw : undefined
+}
+
+export async function removeProvenance(store: StoreLike, skillId: string): Promise<void> {
+  await store.delete(provenanceKey(skillId))
+}
+
+export async function loadTrash(store: StoreLike): Promise<TrashEntry[]> {
+  const raw = await store.get(TRASH_STORAGE_KEY)
+  if (!Array.isArray(raw)) return []
+  const entries: TrashEntry[] = []
+  for (const item of raw) {
+    if (typeof item !== 'object' || item === null) continue
+    const record = item as Record<string, unknown>
+    if (
+      typeof record.trashId === 'string' &&
+      typeof record.skillId === 'string' &&
+      typeof record.name === 'string' &&
+      typeof record.originalPath === 'string' &&
+      typeof record.trashPath === 'string' &&
+      typeof record.at === 'number'
+    ) {
+      entries.push({
+        trashId: record.trashId,
+        skillId: record.skillId,
+        name: record.name,
+        originalPath: record.originalPath,
+        trashPath: record.trashPath,
+        at: record.at
+      })
+    }
+  }
+  return entries.sort((a, b) => b.at - a.at)
+}
+
+export function resolveSkill(config: RootConfig, skillId: string): ScannedSkill {
+  const parsed = parseSkillId(skillId)
+  if (!parsed) throw new SkillPanelError('invalid_params', `无效的技能标识：${skillId}`)
+  const scan = scanSkills(config)
+  const skill = scan.skills.find((item) => item.id === skillId)
+  if (!skill) throw new SkillPanelError('not_found', `找不到技能 ${skillId}（可能已被移动或删除，请刷新）。`)
+  return skill
+}
+
+function rootForSkill(config: RootConfig, skill: ScannedSkill): string {
+  if (skill.source === 'global') {
+    assertInside(config.globalSkillsDir, skill.dirPath, '技能目录')
+    return config.globalSkillsDir
+  }
+  const bot = listBots(config).find((item) => item.id === skill.botId)
+  if (!bot) throw new SkillPanelError('not_found', `找不到 bot ${skill.botId ?? ''}`)
+  assertInside(bot.skillsDir, skill.dirPath, '技能目录')
+  return bot.skillsDir
+}
+
+function writeSkillFile(filePath: string, fileIsSymlink: boolean, content: string): void {
+  if (fileIsSymlink) {
+    fs.writeFileSync(filePath, content, { encoding: 'utf8' })
+    return
+  }
+  const dir = path.dirname(filePath)
+  const temp = path.join(
+    dir,
+    `.skillpanel-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.tmp`
+  )
+  try {
+    fs.writeFileSync(temp, content, { encoding: 'utf8' })
+    fs.renameSync(temp, filePath)
+  } catch (error) {
+    try {
+      fs.rmSync(temp, { force: true })
+    } catch {
+      // Ignore cleanup failure; the original error is what matters.
+    }
+    throw error
+  }
+}
+
+function skillSourceLabel(skill: { source: 'global' | 'bot'; botName?: string; botId?: string }): string {
+  if (skill.source === 'global') return '全局'
+  return `bot：${skill.botName ?? skill.botId ?? ''}`
+}
+
+export type CreateSkillInput = {
+  scope: 'global' | 'bot'
+  botId?: string
+  dirName: string
+  name?: string
+  description?: string
+  content?: string
+  note?: string
+}
+
+export function createSkill(
+  config: RootConfig,
+  input: CreateSkillInput,
+  now: number
+): { skillId: string; dirPath: string; filePath: string; content: string; resources: [] } {
+  const dirName = validateDirName(input.dirName)
+  let root: string
+  if (input.scope === 'global') {
+    root = config.globalSkillsDir
+  } else {
+    if (!input.botId) throw new SkillPanelError('invalid_params', '请选择要创建技能的 bot。')
+    const bot = listBots(config).find((item) => item.id === input.botId)
+    if (!bot) throw new SkillPanelError('not_found', `找不到 bot：${input.botId}`)
+    root = bot.skillsDir
+  }
+  assertInside(root, path.join(root, dirName), '新技能目录')
+  const dirPath = path.join(root, dirName)
+  if (lstatSafe(dirPath)) {
+    throw new SkillPanelError('conflict', `目标位置已存在同名目录：${dirPath}`)
+  }
+  const name = (input.name ?? '').trim() || dirName
+  const description = (input.description ?? '').trim()
+  const content =
+    typeof input.content === 'string' && input.content.trim() !== ''
+      ? normalizeNewlines(input.content)
+      : serializeSkillFile({ name, description })
+  try {
+    fs.mkdirSync(root, { recursive: true })
+    fs.mkdirSync(dirPath)
+    fs.writeFileSync(path.join(dirPath, SKILL_FILE), content, { encoding: 'utf8', flag: 'wx' })
+  } catch (error) {
+    try {
+      fs.rmSync(dirPath, { recursive: true, force: true })
+    } catch {
+      // Ignore cleanup failure.
+    }
+    if (error instanceof SkillPanelError) throw error
+    throw new SkillPanelError(
+      'action_failed',
+      `创建技能目录失败：${error instanceof Error ? error.message : String(error)}`
+    )
+  }
+  return {
+    skillId: makeSkillId(input.scope, input.botId, dirName),
+    dirPath,
+    filePath: path.join(dirPath, SKILL_FILE),
+    content,
+    resources: []
+  }
+}
+
+export type SaveSkillInput = {
+  id: string
+  baseHash: string
+  content: string
+  note: string
+}
+
+export async function saveSkill(
+  config: RootConfig,
+  store: StoreLike,
+  input: SaveSkillInput,
+  now: number
+): Promise<CommitSaveResult & { filePath: string }> {
+  if (typeof input.content !== 'string' || input.content.trim() === '') {
+    throw new SkillPanelError('invalid_params', 'SKILL.md 内容不能为空。')
+  }
+  const skill = resolveSkill(config, input.id)
+  const root = rootForSkill(config, skill)
+  assertInside(root, skill.filePath, 'SKILL.md 路径')
+  const diskContent = fs.readFileSync(skill.filePath, 'utf8')
+  const result = await commitSave({
+    store,
+    skillId: skill.id,
+    baseHash: input.baseHash,
+    currentDiskContent: diskContent,
+    currentDiskResources: skill.resources,
+    newContent: normalizeNewlines(input.content),
+    note: input.note,
+    at: now,
+    write: (content) => writeSkillFile(skill.filePath, skill.fileIsSymlink, content)
+  })
+  return { ...result, filePath: skill.filePath }
+}
+
+export function toggleSkill(config: RootConfig, skillId: string, enabled: boolean): { enabled: boolean } {
+  const skill = resolveSkill(config, skillId)
+  const root = rootForSkill(config, skill)
+  assertInside(root, skill.dirPath, '技能目录')
+  const activePath = path.join(skill.dirPath, SKILL_FILE)
+  const disabledPath = path.join(skill.dirPath, DISABLED_SKILL_FILE)
+  if (skill.enabled === enabled) return { enabled: skill.enabled }
+  if (enabled) {
+    if (!lstatSafe(disabledPath)) {
+      throw new SkillPanelError('not_found', '找不到 SKILL.md.disabled，无法启用该技能。')
+    }
+    if (lstatSafe(activePath)) {
+      throw new SkillPanelError('conflict', '目录内同时存在 SKILL.md 与 SKILL.md.disabled，请先手动处理后重试。')
+    }
+    fs.renameSync(disabledPath, activePath)
+  } else {
+    if (!lstatSafe(activePath)) {
+      throw new SkillPanelError('not_found', '找不到 SKILL.md，无法停用该技能。')
+    }
+    if (lstatSafe(disabledPath)) {
+      throw new SkillPanelError('conflict', '目录内已存在 SKILL.md.disabled，请先手动处理后重试。')
+    }
+    fs.renameSync(activePath, disabledPath)
+  }
+  return { enabled }
+}
+
+export async function deleteSkill(
+  config: RootConfig,
+  store: StoreLike,
+  skillId: string,
+  now: number
+): Promise<TrashEntry> {
+  const skill = resolveSkill(config, skillId)
+  const root = rootForSkill(config, skill)
+  assertInside(root, skill.dirPath, '技能目录')
+
+  const versions = await loadStoredVersions(store, skill.id)
+  const last = versions[versions.length - 1]
+  if (!last || last.hash !== skill.hash) {
+    await appendVersion(store, skill.id, {
+      content: skill.content,
+      hash: skill.hash,
+      resources: skill.resources,
+      origin: last ? 'backup' : 'baseline',
+      note: last ? '删除前自动保留当前版本' : '删除前自动保留当前版本（基线）',
+      at: now,
+      existing: versions
+    })
+  }
+
+  const trashDir = path.join(root, '.trash')
+  fs.mkdirSync(trashDir, { recursive: true })
+  let trashId = `${Math.max(0, Math.floor(now)).toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+  let trashPath = path.join(trashDir, `${skill.dirName}-${trashId}`)
+  while (lstatSafe(trashPath)) {
+    trashId = `${Math.max(0, Math.floor(now)).toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+    trashPath = path.join(trashDir, `${skill.dirName}-${trashId}`)
+  }
+  assertInside(trashDir, trashPath, '回收站路径')
+  try {
+    fs.renameSync(skill.dirPath, trashPath)
+  } catch (error) {
+    throw new SkillPanelError(
+      'action_failed',
+      `移入回收站失败：${error instanceof Error ? error.message : String(error)}`
+    )
+  }
+  const entry: TrashEntry = {
+    trashId,
+    skillId: skill.id,
+    name: skill.name,
+    originalPath: skill.dirPath,
+    trashPath,
+    at: now
+  }
+  const trash = await loadTrash(store)
+  await store.set(TRASH_STORAGE_KEY, [entry, ...trash])
+  return entry
+}
+
+export async function restoreTrash(
+  config: RootConfig,
+  store: StoreLike,
+  trashId: string
+): Promise<{ skillId: string; restoredPath: string }> {
+  const trash = await loadTrash(store)
+  const entry = trash.find((item) => item.trashId === trashId)
+  if (!entry) throw new SkillPanelError('not_found', '回收站中找不到该记录。')
+  const allowedRoot = isInside(config.botsDir, entry.originalPath) || isInside(config.globalSkillsDir, entry.originalPath)
+  if (!allowedRoot) {
+    throw new SkillPanelError('invalid_params', '回收站记录的原路径不在技能目录内，已拒绝恢复。')
+  }
+  const trashAllowed =
+    isInside(config.botsDir, entry.trashPath) || isInside(config.globalSkillsDir, entry.trashPath)
+  if (!trashAllowed) {
+    throw new SkillPanelError('invalid_params', '回收站记录的备份路径不在技能目录内，已拒绝恢复。')
+  }
+  if (!lstatSafe(entry.trashPath)) {
+    throw new SkillPanelError('not_found', '回收站中的备份目录已不存在。')
+  }
+  if (lstatSafe(entry.originalPath)) {
+    throw new SkillPanelError('conflict', `原位置已被占用，无法恢复：${entry.originalPath}`)
+  }
+  try {
+    fs.mkdirSync(path.dirname(entry.originalPath), { recursive: true })
+    fs.renameSync(entry.trashPath, entry.originalPath)
+  } catch (error) {
+    throw new SkillPanelError(
+      'action_failed',
+      `恢复失败：${error instanceof Error ? error.message : String(error)}`
+    )
+  }
+  await store.set(
+    TRASH_STORAGE_KEY,
+    trash.filter((item) => item.trashId !== trashId)
+  )
+  return { skillId: entry.skillId, restoredPath: entry.originalPath }
+}
+
+export type ShareSkillInput = {
+  sourceId: string
+  targetBotId: string
+  mode: ShareMode
+}
+
+export async function shareSkill(
+  config: RootConfig,
+  store: StoreLike,
+  input: ShareSkillInput,
+  now: number
+): Promise<{ targetSkillId: string; targetPath: string; provenance: Provenance; version: StoredVersion }> {
+  if (input.mode !== 'copy' && input.mode !== 'symlink') {
+    throw new SkillPanelError('invalid_params', '共享方式只能是「复制」或「软链接」。')
+  }
+  const source = resolveSkill(config, input.sourceId)
+  const targetBot = listBots(config).find((bot) => bot.id === input.targetBotId)
+  if (!targetBot) throw new SkillPanelError('not_found', `找不到目标 bot：${input.targetBotId}`)
+  if (source.source === 'bot' && source.botId === targetBot.id) {
+    throw new SkillPanelError('invalid_params', '不能把技能共享给同一个 bot。')
+  }
+  if (source.source === 'global' && source.isSymlink) {
+    // Sharing a symlinked global skill links/copies its real target; that is fine.
+  }
+
+  const targetSkillsDir = targetBot.skillsDir
+  assertInside(config.botsDir, targetSkillsDir, '目标 bot 的 skills 目录')
+  const dest = path.join(targetSkillsDir, source.dirName)
+  assertInside(targetSkillsDir, dest, '共享目标目录')
+  if (lstatSafe(dest)) {
+    throw new SkillPanelError('conflict', `目标 bot 已存在目录 skills/${source.dirName}，已拒绝覆盖。`)
+  }
+  const scan = scanSkills(config)
+  const sameNameConflict = scan.skills.find(
+    (candidate) =>
+      candidate.source === 'bot' &&
+      candidate.botId === targetBot.id &&
+      normalizeSkillName(candidate.name) === normalizeSkillName(source.name)
+  )
+  if (sameNameConflict) {
+    throw new SkillPanelError(
+      'conflict',
+      `目标 bot 已存在同名技能「${source.name}」（目录 ${sameNameConflict.dirName}），已拒绝覆盖。`
+    )
+  }
+
+  try {
+    fs.mkdirSync(targetSkillsDir, { recursive: true })
+    if (input.mode === 'symlink') {
+      const linkType = process.platform === 'win32' ? 'junction' : 'dir'
+      fs.symlinkSync(source.realDirPath, dest, linkType)
+    } else {
+      fs.cpSync(source.realDirPath, dest, {
+        recursive: true,
+        dereference: true,
+        filter: (from) => {
+          const base = path.basename(from)
+          return base !== '.git' && base !== DISABLED_SKILL_FILE
+        }
+      })
+      const copiedSkillFile = path.join(dest, SKILL_FILE)
+      if (!lstatSafe(copiedSkillFile)) {
+        fs.writeFileSync(copiedSkillFile, source.content, { encoding: 'utf8', flag: 'wx' })
+      }
+    }
+  } catch (error) {
+    try {
+      fs.rmSync(dest, { recursive: true, force: true })
+    } catch {
+      // Ignore cleanup failure.
+    }
+    throw new SkillPanelError(
+      'action_failed',
+      `共享技能失败：${error instanceof Error ? error.message : String(error)}`
+    )
+  }
+
+  const targetSkillId = makeSkillId('bot', targetBot.id, source.dirName)
+  const provenance: Provenance = {
+    fromSkillId: source.id,
+    fromLabel: `${source.name}（${skillSourceLabel(source)}）`,
+    mode: input.mode,
+    at: now,
+    sourceHash: source.hash
+  }
+  await store.set(provenanceKey(targetSkillId), provenance)
+  const modeLabel = input.mode === 'symlink' ? '软链接' : '复制'
+  const version = await appendVersion(store, targetSkillId, {
+    content: source.content,
+    hash: source.hash,
+    resources: source.resources,
+    origin: 'import',
+    note: `从 ${source.name}（${skillSourceLabel(source)}）${modeLabel}而来`,
+    at: now
+  })
+  return { targetSkillId, targetPath: dest, provenance, version }
+}
+
+export type RollbackInput = {
+  id: string
+  versionId: string
+  note: string
+}
+
+export async function rollbackSkill(
+  config: RootConfig,
+  store: StoreLike,
+  input: RollbackInput,
+  now: number
+): Promise<CommitRollbackResult & { filePath: string }> {
+  const skill = resolveSkill(config, input.id)
+  const root = rootForSkill(config, skill)
+  assertInside(root, skill.filePath, 'SKILL.md 路径')
+  const diskContent = fs.readFileSync(skill.filePath, 'utf8')
+  const result = await commitRollback({
+    store,
+    skillId: skill.id,
+    versionId: input.versionId,
+    currentDiskContent: diskContent,
+    currentDiskResources: skill.resources,
+    note: input.note ?? '',
+    at: now,
+    write: (content) => writeSkillFile(skill.filePath, skill.fileIsSymlink, content)
+  })
+  return { ...result, filePath: skill.filePath }
+}
+
+export async function recordSkillVersion(
+  config: RootConfig,
+  store: StoreLike,
+  skillId: string,
+  note: string,
+  now: number
+): Promise<StoredVersion> {
+  const skill = resolveSkill(config, skillId)
+  return recordCurrentVersion({
+    store,
+    skillId: skill.id,
+    content: skill.content,
+    resources: skill.resources,
+    note,
+    at: now
+  })
+}

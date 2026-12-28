@@ -2,10 +2,10 @@
   "manifestVersion": 2,
   "id": "orca-skill-panel",
   "name": "Skill Panel",
-  "version": "0.1.0",
-  "description": "A sidebar panel and the worker that answers it.",
+  "version": "0.2.0",
+  "description": "技能管理可视化面板：扫描全局与各 bot 私有技能，管理 SKILL.md 与启用状态，记录版本历史与差异，检测跨 bot 共享与漂移，并以关系图展示技能之间的关联。",
   "engines": {
-    "orca": ">=1.4.246"
+    "orca": ">=1.4.248"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -14,7 +14,7 @@
     "panels": [
       {
         "id": "orca-skill-panel",
-        "title": "Skill Panel",
+        "title": "技能面板",
         "icon": "blocks",
         "entry": "src/panel.tsx",
         "ui": "components"
