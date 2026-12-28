@@ -21,9 +21,10 @@ function version(
   hash: string,
   origin: VersionSummary['origin'],
   note: string,
-  at: number
+  at: number,
+  treeHash = `tree-${id}`
 ): VersionSummary {
-  return { id, at, hash, size: 120, origin, note, fileCount: 0 }
+  return { id, at, hash, treeHash, size: 120, origin, note, fileCount: 2 }
 }
 
 function summary(overrides: Partial<SkillSummary> & { id: string; name: string }): SkillSummary {
@@ -44,27 +45,41 @@ function summary(overrides: Partial<SkillSummary> & { id: string; name: string }
     resourceCount: 0,
     versionCount: 1,
     changedSinceSnapshot: false,
+    treeHash: `tree-${id}`,
     hasDraft: false,
     ...overrides
   }
 }
 
 function emptyDraft(overrides: Partial<DraftInfo> = {}): DraftInfo {
+  const diff = {
+    identical: false,
+    adds: 1,
+    dels: 0,
+    unified: '@@ -1,3 +1,4 @@\n # demo\n+草稿新增\n',
+    truncated: false,
+    lines: []
+  }
   return {
     content: '---\nname: demo\ndescription: x\n---\n\nbody\n',
     note: '',
     baseHash: 'base-hash',
+    baseTreeHash: 'base-tree',
     updatedAt: 1_700_000_500_000,
     hash: 'draft-hash',
     issues: [],
-    diff: {
-      identical: false,
-      adds: 1,
-      dels: 0,
-      unified: '@@ -1,3 +1,4 @@\n # demo\n+草稿新增\n',
-      truncated: false,
-      lines: []
-    },
+    diff,
+    fileChanges: [
+      {
+        path: 'SKILL.md',
+        type: 'modified',
+        oldHash: 'base-hash',
+        newHash: 'draft-hash',
+        oldSize: 100,
+        newSize: 110,
+        diff
+      }
+    ],
     baseMatchesActive: true,
     ...overrides
   }
@@ -158,6 +173,7 @@ function createBackend() {
       draft: null,
       pendingChange: false,
       pendingDiff: null,
+      pendingFileChanges: [],
       pendingResourcesChanged: false
     }
   }
@@ -176,6 +192,24 @@ function createBackend() {
       truncated: false,
       lines: []
     },
+    pendingFileChanges: [
+      {
+        path: 'SKILL.md',
+        type: 'modified',
+        oldHash: 'hash-overview-v2',
+        newHash: 'hash-overview-pending',
+        oldSize: 120,
+        newSize: 140,
+        diff: {
+          identical: false,
+          adds: 1,
+          dels: 0,
+          unified: '@@ -1,3 +1,4 @@\n # thcli-overview\n \n 请先阅读 thcli-shared 的公共协议。\n+外部新增的一行\n',
+          truncated: false,
+          lines: []
+        }
+      }
+    ],
     pendingResourcesChanged: false
   }
 
@@ -294,17 +328,46 @@ function createBackend() {
       if (!detail) throw new Error(`找不到技能 ${input.id}`)
       return clone(detail)
     },
-    'skills.saveDraft': (input: { id: string; baseHash: string; content: string; note: string }) => {
+    'skills.saveDraft': (input: {
+      id: string
+      baseHash: string
+      baseTreeHash: string
+      content: string
+      note: string
+    }) => {
       calls.push({ name: 'skills.saveDraft', input: clone(input) })
       const detail = details[input.id]
       draftCounter++
+      const draftHash = `draft-hash-${draftCounter}`
+      const draftDiff = {
+        identical: false,
+        adds: 1,
+        dels: 0,
+        unified: '@@ -1,3 +1,4 @@\n # demo\n+草稿新增\n',
+        truncated: false,
+        lines: []
+      }
       const draft = emptyDraft({
         content: input.content,
         note: input.note,
         baseHash: input.baseHash,
+        baseTreeHash: input.baseTreeHash,
         updatedAt: 1_700_000_500_000 + draftCounter,
-        hash: `draft-hash-${draftCounter}`,
-        baseMatchesActive: input.baseHash === detail.summary.hash
+        hash: draftHash,
+        diff: draftDiff,
+        fileChanges: [
+          {
+            path: 'SKILL.md',
+            type: 'modified',
+            oldHash: detail.summary.hash,
+            newHash: draftHash,
+            oldSize: detail.summary.size,
+            newSize: input.content.length,
+            diff: draftDiff
+          }
+        ],
+        baseMatchesActive:
+          input.baseHash === detail.summary.hash && input.baseTreeHash === detail.summary.treeHash
       })
       detail.draft = draft
       detail.summary.hasDraft = true
@@ -322,7 +385,8 @@ function createBackend() {
         draft.hash,
         'publish',
         input.note.trim() || draft.note.trim() || '发布草稿',
-        1_700_000_600_000
+        1_700_000_600_000,
+        `tree-published-${detail.versions.length + 1}`
       )
       detail.versions.push(published)
       detail.content = draft.content
@@ -330,6 +394,7 @@ function createBackend() {
       detail.pendingChange = false
       detail.pendingDiff = null
       detail.summary.hash = draft.hash
+      detail.summary.treeHash = published.treeHash
       detail.summary.versionCount = detail.versions.length
       detail.summary.latestVersionId = published.id
       detail.summary.latestVersionAt = published.at
@@ -362,19 +427,32 @@ function createBackend() {
     },
     'history.diff': (input: { id: string; from: string; to: string }): DiffResponse => {
       calls.push({ name: 'history.diff', input: clone(input) })
+      const skillDiff = {
+        identical: false,
+        adds: 1,
+        dels: 1,
+        unified: '@@ -1,3 +1,3 @@\n # thcli-overview\n-旧的一行\n+新的一行\n',
+        truncated: false,
+        lines: []
+      }
       return {
         fromLabel: 'v1（hash-ove）',
         toLabel: 'v2（hash-ove）',
         fromHash: 'hash-overview-v1',
         toHash: 'hash-overview-v2',
-        diff: {
-          identical: false,
-          adds: 1,
-          dels: 1,
-          unified: '@@ -1,3 +1,3 @@\n # thcli-overview\n-旧的一行\n+新的一行\n',
-          truncated: false,
-          lines: []
-        }
+        diff: skillDiff,
+        fileChanges: [
+          {
+            path: 'SKILL.md',
+            type: 'modified',
+            oldHash: 'hash-overview-v1',
+            newHash: 'hash-overview-v2',
+            oldSize: 100,
+            newSize: 110,
+            diff: skillDiff
+          },
+          { path: 'scripts/common.sh', type: 'added', newHash: 'sha-script', newSize: 32 }
+        ]
       }
     },
     'history.annotate': (input: { id: string; versionId: string; note: string }) => {
@@ -478,6 +556,7 @@ test('editing saves a draft only after confirmation, then publishing needs a sec
   assert.deepEqual(saves[0].input, {
     id: 'global/thcli-overview',
     baseHash: 'hash-overview-v2',
+    baseTreeHash: 'tree-global/thcli-overview',
     content: VALID_EDIT,
     note: '测试保存'
   })
@@ -628,12 +707,17 @@ test('history tab shows pending change, diffs versions and rolls back with backu
     to: 'v2-bbbb'
   })
   assert.ok(view.find({ text: /\+1/ }))
+  assert.ok(view.find({ text: /修改文件 1/ }))
+  assert.ok(view.find({ text: /新增文件 1/ }))
+  assert.ok(view.find({ text: /scripts\/common\.sh/ }))
+  const diffView = view.find({ type: 'CodeView' })
+  assert.match(String(diffView?.props.label ?? ''), /SKILL\.md/)
 
   // Newest version is listed first, so the second "回退到此版本" belongs to v1.
   const rollbackButtons = view.findAll({ text: '回退到此版本' })
   assert.equal(rollbackButtons.length, 2)
   await view.press(rollbackButtons[1])
-  assert.ok(view.find({ text: /回退前会自动保留当前版本/ }))
+  assert.ok(view.find({ text: /回退前会自动快照当前目录/ }))
   assert.equal(backend.calls.some((call) => call.name === 'history.rollback'), false)
   await view.press({ text: '确认执行' })
   await view.settled()

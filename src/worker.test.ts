@@ -125,6 +125,7 @@ test('draft isolation, risk checks, publish, external changes, annotation and ro
     const savedDraft = await instance.request('skills.saveDraft', {
       id: 'global/demo',
       baseHash: initial.summary.hash,
+      baseTreeHash: initial.summary.treeHash,
       content: edited,
       note: '补充一行'
     })
@@ -154,6 +155,7 @@ test('draft isolation, risk checks, publish, external changes, annotation and ro
       instance.request('skills.saveDraft', {
         id: 'global/demo',
         baseHash: initial.summary.hash,
+        baseTreeHash: initial.summary.treeHash,
         content: '# no frontmatter\n',
         note: ''
       }),
@@ -163,6 +165,7 @@ test('draft isolation, risk checks, publish, external changes, annotation and ro
       instance.request('skills.saveDraft', {
         id: 'global/demo',
         baseHash: initial.summary.hash,
+        baseTreeHash: initial.summary.treeHash,
         content: original.replace('line b', 'line B\nrm -rf /\n'),
         note: ''
       }),
@@ -172,6 +175,7 @@ test('draft isolation, risk checks, publish, external changes, annotation and ro
       instance.request('skills.saveDraft', {
         id: 'global/demo',
         baseHash: 'stale-base-hash',
+        baseTreeHash: initial.summary.treeHash,
         content: `${edited}\nstale`,
         note: '过期写入'
       }),
@@ -181,6 +185,7 @@ test('draft isolation, risk checks, publish, external changes, annotation and ro
       instance.request('skills.saveDraft', {
         id: 'global/demo',
         baseHash: initial.summary.hash,
+        baseTreeHash: initial.summary.treeHash,
         content: '   \n',
         note: ''
       }),
@@ -190,6 +195,7 @@ test('draft isolation, risk checks, publish, external changes, annotation and ro
       instance.request('skills.saveDraft', {
         id: 'global/demo',
         baseHash: initial.summary.hash,
+        baseTreeHash: initial.summary.treeHash,
         content: original,
         note: ''
       }),
@@ -262,6 +268,7 @@ test('draft isolation, risk checks, publish, external changes, annotation and ro
     const draftOnPending = await instance.request('skills.saveDraft', {
       id: 'global/demo',
       baseHash: detail.summary.hash,
+      baseTreeHash: detail.summary.treeHash,
       content: `${original}\n# draft line\n`,
       note: '基于 pending'
     })
@@ -516,6 +523,186 @@ test('share a skill by copy and by symlink, with provenance and drift detection'
       instance.request('skills.detail', { id: 'global/does-not-exist' }),
       (error: unknown) => (error as { code?: string }).code === 'not_found'
     )
+    assert.deepEqual(instance.refusals, [])
+    await instance.deactivate()
+  })
+})
+
+test('whole-directory snapshots, file-level diff and rollback restore scripts, notes and binary assets', async () => {
+  await withWorkspace(async (ws) => {
+    const original = serializeSkillFile({ name: 'demo', description: '演示', body: 'line a\nline b\n' })
+    const edited = original.replace('line b', 'line B\nline c')
+    const dir = ws.addSkill({ scope: 'global' }, 'demo', { content: original })
+    ws.writeFile(dir, 'scripts/run.sh', 'echo v1\n')
+    ws.writeFile(dir, 'notes/guide.md', 'guide v1\n')
+    fs.mkdirSync(path.join(dir, 'assets'), { recursive: true })
+    const originalBytes = new Uint8Array([0, 1, 2, 255, 254])
+    fs.writeFileSync(path.join(dir, 'assets', 'logo.bin'), originalBytes)
+    const readBytes = (rel: string) => Array.from(fs.readFileSync(path.join(dir, rel)))
+
+    const { instance } = await mountOn(ws)
+    await instance.request('skills.refresh')
+    const codeOf = (error: unknown) => (error as { code?: string }).code
+
+    let detail = await instance.request('skills.detail', { id: 'global/demo' })
+    assert.equal(detail.versions.length, 1)
+    assert.equal(detail.versions[0].fileCount, 4)
+    assert.equal(detail.summary.activeVersionId, detail.versions[0].id)
+    assert.deepEqual(
+      detail.resources.map((resource) => resource.path),
+      ['assets/logo.bin', 'notes/guide.md', 'scripts/run.sh']
+    )
+    assert.equal(
+      detail.resources.find((resource) => resource.path === 'assets/logo.bin')?.encoding,
+      'base64'
+    )
+    assert.equal(detail.pendingFileChanges.length, 0)
+    const v1 = detail.versions[0]
+
+    // Publishing a draft replaces SKILL.md and records the whole tree; scripts stay untouched.
+    await instance.request('skills.saveDraft', {
+      id: 'global/demo',
+      baseHash: detail.summary.hash,
+      baseTreeHash: detail.summary.treeHash,
+      content: edited,
+      note: '发布新版本'
+    })
+    // Any resource change after the draft was saved makes the draft base stale.
+    ws.writeFile(dir, 'scripts/run.sh', 'echo v2-tmp\n')
+    let staleDetail = await instance.request('skills.detail', { id: 'global/demo' })
+    assert.equal(staleDetail.draft?.baseMatchesActive, false)
+    await assert.rejects(
+      instance.request('skills.publishDraft', { id: 'global/demo', note: '' }),
+      (error: unknown) => codeOf(error) === 'conflict'
+    )
+    await assert.rejects(
+      instance.request('skills.saveDraft', {
+        id: 'global/demo',
+        baseHash: detail.summary.hash,
+        baseTreeHash: detail.summary.treeHash,
+        content: edited,
+        note: ''
+      }),
+      (error: unknown) => codeOf(error) === 'conflict'
+    )
+    await instance.request('skills.discardDraft', { id: 'global/demo' })
+    ws.writeFile(dir, 'scripts/run.sh', 'echo v1\n')
+    await instance.request('skills.refresh')
+    detail = await instance.request('skills.detail', { id: 'global/demo' })
+    await instance.request('skills.saveDraft', {
+      id: 'global/demo',
+      baseHash: detail.summary.hash,
+      baseTreeHash: detail.summary.treeHash,
+      content: edited,
+      note: '发布新版本'
+    })
+    const published = await instance.request('skills.publishDraft', { id: 'global/demo', note: '' })
+    assert.equal(fs.readFileSync(path.join(dir, 'SKILL.md'), 'utf8'), edited)
+    assert.equal(fs.readFileSync(path.join(dir, 'scripts', 'run.sh'), 'utf8'), 'echo v1\n')
+    assert.equal(fs.readFileSync(path.join(dir, 'notes', 'guide.md'), 'utf8'), 'guide v1\n')
+    assert.deepEqual(readBytes('assets/logo.bin'), Array.from(originalBytes))
+    detail = await instance.request('skills.detail', { id: 'global/demo' })
+    assert.equal(detail.versions[1].id, published.versionId)
+    assert.equal(detail.versions[1].origin, 'publish')
+    assert.equal(detail.versions[1].fileCount, 4)
+    assert.equal(detail.versions[1].note, '发布新版本')
+    assert.equal(detail.summary.activeVersionId, published.versionId)
+    const v2 = detail.versions[1]
+
+    // External changes: script modified, notes deleted, extra file added, binary asset modified.
+    ws.writeFile(dir, 'scripts/run.sh', 'echo v2\n')
+    fs.rmSync(path.join(dir, 'notes', 'guide.md'))
+    ws.writeFile(dir, 'extra/new.txt', 'added later\n')
+    const changedBytes = new Uint8Array([0, 9, 9, 255, 254])
+    fs.writeFileSync(path.join(dir, 'assets', 'logo.bin'), changedBytes)
+    const refreshed = await instance.request('skills.refresh')
+    assert.equal(refreshed.externalRecorded, 1)
+    detail = await instance.request('skills.detail', { id: 'global/demo' })
+    assert.equal(detail.versions.length, 3)
+    const v3 = detail.versions[2]
+    assert.equal(v3.origin, 'external')
+    assert.match(v3.note, /SKILL\.md 未变/)
+    assert.match(v3.note, /文件变化：新增 1、修改 2、删除 1/)
+    assert.equal(v3.fileCount, 4)
+    assert.equal(detail.summary.activeVersionId, v3.id)
+    assert.equal(detail.pendingChange, false)
+    assert.equal(detail.pendingFileChanges.length, 0)
+
+    // File-level diff between the publish version and the external version (SKILL.md unchanged).
+    const treeDiff = await instance.request('history.diff', {
+      id: 'global/demo',
+      from: v2.id,
+      to: v3.id
+    })
+    assert.equal(treeDiff.diff.identical, true)
+    assert.deepEqual(
+      treeDiff.fileChanges.map((change) => `${change.type}:${change.path}`),
+      [
+        'modified:assets/logo.bin',
+        'added:extra/new.txt',
+        'removed:notes/guide.md',
+        'modified:scripts/run.sh'
+      ]
+    )
+    const scriptChange = treeDiff.fileChanges.find((change) => change.path === 'scripts/run.sh')
+    assert.match(scriptChange?.diff?.unified ?? '', /-echo v1/)
+    assert.match(scriptChange?.diff?.unified ?? '', /\+echo v2/)
+    const binaryChange = treeDiff.fileChanges.find((change) => change.path === 'assets/logo.bin')
+    assert.equal(binaryChange?.binary, true)
+    assert.equal(binaryChange?.diff, undefined)
+    assert.equal(treeDiff.fileChanges.find((change) => change.path === 'notes/guide.md')?.oldSize, 9)
+
+    // Unrecorded changes (stray nested file + script edit) before rollback are auto-preserved.
+    ws.writeFile(dir, 'scripts/run.sh', 'echo unrecorded\n')
+    ws.writeFile(dir, 'stray/deep/file.txt', 'stray\n')
+    const rolled = await instance.request('history.rollback', {
+      id: 'global/demo',
+      versionId: v1.id,
+      note: ''
+    })
+    assert.ok(rolled.backupVersionId)
+    // Whole directory is back to the v1 state: SKILL.md, scripts, notes and binary asset restored;
+    // files added later are removed and emptied directories pruned.
+    assert.equal(fs.readFileSync(path.join(dir, 'SKILL.md'), 'utf8'), original)
+    assert.equal(fs.readFileSync(path.join(dir, 'scripts', 'run.sh'), 'utf8'), 'echo v1\n')
+    assert.equal(fs.readFileSync(path.join(dir, 'notes', 'guide.md'), 'utf8'), 'guide v1\n')
+    assert.deepEqual(readBytes('assets/logo.bin'), Array.from(originalBytes))
+    assert.equal(fs.existsSync(path.join(dir, 'extra', 'new.txt')), false)
+    assert.equal(fs.existsSync(path.join(dir, 'extra')), false)
+    assert.equal(fs.existsSync(path.join(dir, 'stray', 'deep', 'file.txt')), false)
+    assert.equal(fs.existsSync(path.join(dir, 'stray')), false)
+
+    detail = await instance.request('skills.detail', { id: 'global/demo' })
+    const origins = detail.versions.map((version) => version.origin)
+    assert.equal(origins[origins.length - 1], 'rollback')
+    assert.equal(origins[origins.length - 2], 'backup')
+    assert.equal(detail.versions[detail.versions.length - 1].id, rolled.versionId)
+    assert.equal(detail.versions[detail.versions.length - 1].treeHash, v1.treeHash)
+    assert.equal(detail.summary.activeVersionId, rolled.versionId)
+    assert.equal(detail.versions[detail.versions.length - 1].fileCount, 4)
+    assert.equal(detail.pendingChange, false)
+
+    // The backup version captured the unrecorded tree including the stray file.
+    const backupId = rolled.backupVersionId!
+    const backupDiff = await instance.request('history.diff', {
+      id: 'global/demo',
+      from: v1.id,
+      to: backupId
+    })
+    assert.ok(backupDiff.fileChanges.some((change) => change.type === 'added' && change.path === 'stray/deep/file.txt'))
+
+    // Rollback again to the same version is refused; diff against live disk is clean.
+    await assert.rejects(
+      instance.request('history.rollback', { id: 'global/demo', versionId: v1.id, note: '' }),
+      (error: unknown) => codeOf(error) === 'invalid_params'
+    )
+    const liveDiff = await instance.request('history.diff', {
+      id: 'global/demo',
+      from: v1.id,
+      to: 'current'
+    })
+    assert.equal(liveDiff.diff.identical, true)
+    assert.deepEqual(liveDiff.fileChanges, [])
     assert.deepEqual(instance.refusals, [])
     await instance.deactivate()
   })

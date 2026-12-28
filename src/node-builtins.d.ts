@@ -27,10 +27,11 @@ declare module 'node:fs' {
   export function readdirSync(path: string, options: { withFileTypes: true }): Dirent[]
   export function readFileSync(path: string, encoding: 'utf8'): string
   export function readFileSync(path: string): Uint8Array
-  export function writeFileSync(path: string, data: string, options?: 'utf8' | WriteFileOptions): void
+  export function writeFileSync(path: string, data: string | Uint8Array, options?: 'utf8' | WriteFileOptions): void
   export function appendFileSync(path: string, data: string, options?: 'utf8' | WriteFileOptions): void
   export function renameSync(oldPath: string, newPath: string): void
   export function mkdirSync(path: string, options?: { recursive?: boolean }): void
+  export function rmdirSync(path: string): void
   export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void
   export function cpSync(source: string, destination: string, options?: CpOptions): void
   export function symlinkSync(target: string, path: string, type?: 'dir' | 'file' | 'junction'): void

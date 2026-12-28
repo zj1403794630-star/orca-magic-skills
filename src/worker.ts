@@ -4,7 +4,6 @@
 // handler below is only reached after the panel's explicit confirmation step.
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import './protocol'
-import { diffLines } from './core/diff'
 import { buildDraftInfo, loadDraft } from './core/drafts'
 import { errorMessage, SkillPanelError } from './core/errors'
 import {
@@ -19,15 +18,15 @@ import {
   rollbackSkill,
   saveDraftForSkill,
   shareSkill,
+  snapshotOf,
   toggleSkill
 } from './core/fsops'
 import {
   annotateVersion,
   appendVersion,
   findActiveVersionId,
-  getVersionContent,
   loadStoredVersions,
-  resourcesEqual,
+  loadVersionSnapshot,
   syncHistory,
   toPublicVersion,
   toPublicVersions,
@@ -37,14 +36,16 @@ import {
 import { deriveRelations } from './core/relations'
 import { defaultRoots, parseRoots, scanSkills, type ScannedSkill } from './core/scanner'
 import { buildSharingGroups } from './core/sharing'
-import { sha256Text, shortHash } from './core/text'
+import { byteLength, sha256Text, shortHash } from './core/text'
+import { buildTreeDiff } from './core/treeDiff'
 import type {
   Provenance,
   RefreshResult,
   RootConfig,
   SkillDetail,
   SkillSummary,
-  StoredDraft
+  StoredDraft,
+  TreeSnapshot
 } from './types'
 
 /** Storage key a check scenario or test can seed to point the worker at fixture directories. */
@@ -86,7 +87,7 @@ function toSummary(
   draft: StoredDraft | null
 ): SkillSummary {
   const latest = versions[versions.length - 1]
-  const activeVersionId = findActiveVersionId(versions, skill.hash)
+  const activeVersionId = findActiveVersionId(versions, skill.treeHash)
   return {
     id: skill.id,
     name: skill.name,
@@ -103,15 +104,14 @@ function toSummary(
     fileIsSymlink: skill.fileIsSymlink,
     enabled: skill.enabled,
     hash: skill.hash,
+    treeHash: skill.treeHash,
     size: skill.size,
     mtimeMs: skill.mtimeMs,
     resourceCount: skill.resources.length,
     versionCount: versions.length,
     latestVersionId: latest?.id,
     latestVersionAt: latest?.at,
-    changedSinceSnapshot: latest
-      ? latest.hash !== skill.hash || !resourcesEqual(latest.resources, skill.resources)
-      : true,
+    changedSinceSnapshot: latest ? latest.treeHash !== skill.treeHash : true,
     activeVersionId: activeVersionId ?? undefined,
     hasDraft: draft !== null,
     draftUpdatedAt: draft?.updatedAt,
@@ -129,9 +129,9 @@ async function buildRefresh(
   let externalRecorded = 0
   for (const skill of scan.skills) {
     const synced = await syncHistory(store, skill.id, {
-      content: skill.content,
-      hash: skill.hash,
-      resources: skill.resources,
+      files: skill.files,
+      treeHash: skill.treeHash,
+      contents: skill.contents,
       at: now
     })
     if (synced.kind === 'baseline') baselineCreated++
@@ -174,26 +174,32 @@ async function buildDetail(
   const provenance = await readProvenance(store, skill.id)
   const storedDraft = await loadDraft(store, skill.id)
   const latest = versions[versions.length - 1]
-  const pendingChange = Boolean(latest && latest.hash !== skill.hash)
+  const pendingChange = Boolean(latest && latest.treeHash !== skill.treeHash)
   let pendingDiff = null
+  let pendingFileChanges: SkillDetail['pendingFileChanges'] = []
   if (pendingChange && latest) {
-    const latestContent = await getVersionContent(store, skill.id, latest.id)
-    if (latestContent !== null) pendingDiff = diffLines(latestContent, skill.content)
+    const { snapshot } = await loadVersionSnapshot(store, skill.id, latest.id)
+    const treeDiff = buildTreeDiff(snapshot, snapshotOf(skill))
+    pendingFileChanges = treeDiff.fileChanges
+    pendingDiff = treeDiff.skillDiff.identical ? null : treeDiff.skillDiff
   }
-  const pendingResourcesChanged = Boolean(
-    latest && latest.hash === skill.hash && !resourcesEqual(latest.resources, skill.resources)
-  )
+  const pendingResourcesChanged = Boolean(latest && latest.hash === skill.hash && pendingChange)
   return {
     summary: toSummary(skill, versions, provenance, storedDraft),
     content: skill.content,
     resources: skill.resources,
     versions: toPublicVersions(versions),
     draft: storedDraft
-      ? buildDraftInfo(storedDraft, skill.content, skill.hash, skill.dirName)
+      ? buildDraftInfo(
+          storedDraft,
+          { content: skill.content, hash: skill.hash, treeHash: skill.treeHash },
+          skill.dirName
+        )
       : null,
     provenance,
     pendingChange,
     pendingDiff,
+    pendingFileChanges,
     pendingResourcesChanged
   }
 }
@@ -202,21 +208,26 @@ function versionLabel(versions: StoredVersion[], index: number): string {
   return `v${index + 1}`
 }
 
+type DiffSide = { label: string; hash: string; snapshot: TreeSnapshot }
+
 async function resolveDiffSide(
   store: StoreLike,
   skill: ScannedSkill,
   versions: StoredVersion[],
   ref: string
-): Promise<{ label: string; content: string; hash: string }> {
+): Promise<DiffSide> {
   if (ref === 'current') {
-    return { label: '当前磁盘内容', content: skill.content, hash: skill.hash }
+    return { label: '当前磁盘内容', hash: skill.hash, snapshot: snapshotOf(skill) }
   }
   const index = versions.findIndex((version) => version.id === ref)
   if (index === -1) throw new SkillPanelError('not_found', `找不到版本：${ref}`)
   const version = versions[index]
-  const content = await getVersionContent(store, skill.id, version.id)
-  if (content === null) throw new SkillPanelError('not_found', `版本 ${version.id} 的内容快照已丢失。`)
-  return { label: `${versionLabel(versions, index)}（${shortHash(version.hash, 8)}）`, content, hash: version.hash }
+  const { snapshot } = await loadVersionSnapshot(store, skill.id, version.id)
+  return {
+    label: `${versionLabel(versions, index)}（${shortHash(version.hash, 8)}）`,
+    hash: version.hash,
+    snapshot
+  }
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
@@ -265,10 +276,17 @@ export default function activate(orca: OrcaWorkerApi): void {
         },
         now
       )
+      const createdHash = sha256Text(created.content)
       await appendVersion(store, created.skillId, {
-        content: created.content,
-        hash: sha256Text(created.content),
-        resources: [],
+        files: [
+          {
+            path: 'SKILL.md',
+            hash: createdHash,
+            size: byteLength(created.content),
+            encoding: 'utf8'
+          }
+        ],
+        contents: { [createdHash]: { encoding: 'utf8', data: created.content } },
         origin: 'create',
         note: (input.note ?? '').trim() || '新建技能',
         at: now
@@ -282,10 +300,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     guard(async () => {
       const id = requireString(input?.id, 'id')
       const baseHash = requireString(input?.baseHash, 'baseHash')
+      const baseTreeHash = requireString(input?.baseTreeHash, 'baseTreeHash')
       const content = requireString(input?.content, 'content')
       const note = typeof input?.note === 'string' ? input.note : ''
       const cfg = await config()
-      const draft = await saveDraftForSkill(cfg, store, { id, baseHash, content, note }, Date.now())
+      const draft = await saveDraftForSkill(
+        cfg,
+        store,
+        { id, baseHash, baseTreeHash, content, note },
+        Date.now()
+      )
       changed('draft-save')
       return {
         id,
@@ -353,12 +377,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       const versions = await loadStoredVersions(store, skill.id)
       const fromSide = await resolveDiffSide(store, skill, versions, from)
       const toSide = await resolveDiffSide(store, skill, versions, to)
+      const treeDiff = buildTreeDiff(fromSide.snapshot, toSide.snapshot)
       return {
         fromLabel: fromSide.label,
         toLabel: toSide.label,
         fromHash: fromSide.hash,
         toHash: toSide.hash,
-        diff: diffLines(fromSide.content, toSide.content)
+        diff: treeDiff.skillDiff,
+        fileChanges: treeDiff.fileChanges
       }
     })
   )

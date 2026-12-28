@@ -2,8 +2,9 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import type { StoreLike } from './core/history'
-import { serializeSkillFile } from './core/text'
-import type { RootConfig, SkillSummary } from './types'
+import { byteLength, serializeSkillFile, sha256Text } from './core/text'
+import { computeTreeHash, normalizeTreeFiles } from './core/tree'
+import type { BlobData, RootConfig, SkillSummary, TreeFile, TreeSnapshot } from './types'
 
 export type TempWorkspace = RootConfig & {
   root: string
@@ -141,7 +142,21 @@ export function makeSummary(overrides: Partial<SkillSummary> & { id: string; nam
     resourceCount: 0,
     versionCount: 1,
     changedSinceSnapshot: false,
+    treeHash: `tree-${overrides.id}`,
     hasDraft: false,
     ...overrides
   }
+}
+
+/** Builds a whole-directory tree snapshot from UTF-8 text files keyed by logical path. */
+export function makeTextSnapshot(entries: Record<string, string>): TreeSnapshot {
+  const contents: Record<string, BlobData> = {}
+  const files: TreeFile[] = []
+  for (const [filePath, text] of Object.entries(entries)) {
+    const hash = sha256Text(text)
+    contents[hash] = { encoding: 'utf8', data: text }
+    files.push({ path: filePath, hash, size: byteLength(text), encoding: 'utf8' })
+  }
+  const normalized = normalizeTreeFiles(files)
+  return { files: normalized, treeHash: computeTreeHash(normalized), contents }
 }

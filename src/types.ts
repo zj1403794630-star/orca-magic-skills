@@ -15,12 +15,24 @@ export type BotInfo = {
   hasSkillsDir: boolean
 }
 
-export type SkillResource = {
-  /** Path relative to the skill directory, with `/` separators. */
+export type FileEncoding = 'utf8' | 'base64'
+
+/** One file of a skill snapshot. `path` is relative to the skill directory with `/` separators. */
+export type TreeFile = {
   path: string
   size: number
   hash: string
+  /** How the content blob is stored (utf8 text or base64 bytes). */
+  encoding?: FileEncoding
 }
+
+export type BlobData = {
+  encoding: FileEncoding
+  data: string
+}
+
+/** A skill file other than SKILL.md (scripts, references, assets, ...). */
+export type SkillResource = TreeFile
 
 export type Provenance = {
   fromSkillId: string
@@ -47,6 +59,8 @@ export type StoredDraft = {
   note: string
   /** Hash of the active SKILL.md content this draft was based on. */
   baseHash: string
+  /** Tree hash of the whole active skill directory this draft was based on. */
+  baseTreeHash: string
   updatedAt: number
 }
 
@@ -62,19 +76,38 @@ export type DraftInfo = {
   content: string
   note: string
   baseHash: string
+  baseTreeHash: string
   updatedAt: number
   hash: string
   issues: RiskIssue[]
-  /** Active disk content -> draft content. */
+  /** Active SKILL.md content -> draft content. */
   diff: DiffResult
-  /** The active SKILL.md still equals the draft's base (publishing will not overwrite a newer file). */
+  /** File-level changes the draft would publish (SKILL.md is the only file a draft can edit). */
+  fileChanges: FileChange[]
+  /** The whole active skill directory still equals the draft's base tree (nothing changed outside the draft). */
   baseMatchesActive: boolean
+}
+
+/** One file-level change between two directory snapshots. */
+export type FileChange = {
+  path: string
+  type: 'added' | 'removed' | 'modified'
+  oldHash?: string
+  newHash?: string
+  oldSize?: number
+  newSize?: number
+  /** Unified diff for modified UTF-8 text files under the inline size cap. */
+  diff?: DiffResult
+  binary?: boolean
 }
 
 export type VersionSummary = {
   id: string
   at: number
+  /** sha256 of the SKILL.md content in this version. */
   hash: string
+  /** sha256 of the whole skill directory tree in this version. */
+  treeHash: string
   size: number
   origin: VersionOrigin
   note: string
@@ -97,6 +130,8 @@ export type SkillSummary = {
   fileIsSymlink: boolean
   enabled: boolean
   hash: string
+  /** sha256 of the whole active skill directory tree (SKILL.md + all resource files). */
+  treeHash: string
   size: number
   mtimeMs: number
   resourceCount: number
@@ -104,7 +139,7 @@ export type SkillSummary = {
   latestVersionId?: string
   latestVersionAt?: number
   changedSinceSnapshot: boolean
-  /** Newest recorded version whose SKILL.md hash equals the active directory's content. */
+  /** Newest recorded version whose whole-tree hash equals the active directory's tree. */
   activeVersionId?: string
   /** A draft exists in plugin storage and awaits publishing to the active directory. */
   hasDraft: boolean
@@ -138,8 +173,11 @@ export type SkillDetail = {
   provenance?: Provenance
   /** Disk content differs from the newest recorded version. */
   pendingChange: boolean
+  /** SKILL.md content diff against the newest snapshot, when SKILL.md changed. */
   pendingDiff: DiffResult | null
-  /** Resource manifest differs from the newest recorded version, when content matches. */
+  /** File-level changes between the active directory tree and the newest snapshot. */
+  pendingFileChanges: FileChange[]
+  /** Only resource files differ from the newest recorded version (SKILL.md unchanged). */
   pendingResourcesChanged: boolean
 }
 
@@ -236,5 +274,16 @@ export type DiffResponse = {
   toLabel: string
   fromHash: string
   toHash: string
+  /** SKILL.md content diff. */
   diff: DiffResult
+  /** File-level added/removed/modified entries across the whole skill directory. */
+  fileChanges: FileChange[]
+}
+
+/** Whole-directory snapshot of a skill at one point in time. */
+export type TreeSnapshot = {
+  files: TreeFile[]
+  treeHash: string
+  /** File contents keyed by sha256 hash. */
+  contents: Record<string, BlobData>
 }

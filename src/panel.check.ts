@@ -5,7 +5,8 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { defineCheck } from 'orca/testing'
-import { serializeSkillFile, sha256Text } from './core/text'
+import { byteLength, serializeSkillFile, sha256Text } from './core/text'
+import { computeTreeHash } from './core/tree'
 
 const fixtureRoot = path.join(os.tmpdir(), 'orca-skill-panel-check-fixture')
 
@@ -127,10 +128,15 @@ const draftedStorage: Record<string, unknown> = {}
     description: '带草稿的技能（草稿修订）',
     body: '# draft-demo\n\n这是尚未发布的草稿内容。\n'
   })
+  const activeHash = sha256Text(activeContent)
+  const activeTreeHash = computeTreeHash([
+    { path: 'SKILL.md', hash: activeHash, size: byteLength(activeContent), encoding: 'utf8' }
+  ])
   draftedStorage['sp.draft.global%2Fdraft-demo'] = {
     content: draftContent,
     note: '草稿示例：补充说明',
-    baseHash: sha256Text(activeContent),
+    baseHash: activeHash,
+    baseTreeHash: activeTreeHash,
     updatedAt: 1_700_000_500_000
   }
 }

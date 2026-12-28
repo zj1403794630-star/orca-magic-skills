@@ -1,13 +1,15 @@
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import type { BotInfo, RootConfig, SkillResource, SkillSource } from '../types'
-import { byteLength, parseSkillFile, sha256Bytes, sha256Text } from './text'
+import type { BlobData, BotInfo, RootConfig, SkillResource, SkillSource, TreeFile } from '../types'
+import { encodeBlob } from './blobCodec'
+import { parseSkillFile } from './frontmatter'
+import { byteLength, sha256Bytes, sha256Text } from './text'
+import { compareTreePaths, computeTreeHash, normalizeTreeFiles } from './tree'
 
 export const SKILL_FILE = 'SKILL.md'
 export const DISABLED_SKILL_FILE = 'SKILL.md.disabled'
 const MAX_RESOURCES = 500
-const MAX_HASHED_RESOURCE_BYTES = 4 * 1024 * 1024
 
 export type ScannedSkill = {
   id: string
@@ -28,7 +30,13 @@ export type ScannedSkill = {
   hash: string
   size: number
   mtimeMs: number
+  /** Resource files other than the logical SKILL.md. */
   resources: SkillResource[]
+  /** Whole directory manifest: logical SKILL.md plus every resource file. */
+  files: TreeFile[]
+  treeHash: string
+  /** File contents keyed by sha256 hash (SKILL.md and resources). */
+  contents: Record<string, BlobData>
   frontmatter: Record<string, string>
 }
 
@@ -135,12 +143,19 @@ export function listBots(config: RootConfig): BotInfo[] {
   return bots
 }
 
-function collectResources(rootDir: string, warnings: string[]): SkillResource[] {
-  const out: SkillResource[] = []
+type ResourceCollection = {
+  resources: SkillResource[]
+  contents: Record<string, BlobData>
+}
+
+function collectResources(dirPath: string, warnings: string[]): ResourceCollection {
+  const resources: SkillResource[] = []
+  const contents: Record<string, BlobData> = {}
   const visited = new Set<string>()
+  let limitWarned = false
 
   const walk = (absDir: string, relDir: string): void => {
-    if (out.length >= MAX_RESOURCES) return
+    if (resources.length >= MAX_RESOURCES) return
     let real: string
     try {
       real = fs.realpathSync(absDir)
@@ -157,10 +172,16 @@ function collectResources(rootDir: string, warnings: string[]): SkillResource[] 
     } catch {
       return
     }
-    entries.sort((a, b) => a.name.localeCompare(b.name))
+    entries.sort((a, b) => compareTreePaths(a.name, b.name))
     for (const entry of entries) {
-      if (out.length >= MAX_RESOURCES) break
       if (entry.name.startsWith('.')) continue
+      if (resources.length >= MAX_RESOURCES) {
+        if (!limitWarned) {
+          limitWarned = true
+          warnings.push(`技能 ${dirPath} 的资源文件超过 ${MAX_RESOURCES} 个，其余文件未纳入快照。`)
+        }
+        return
+      }
       const abs = path.join(absDir, entry.name)
       const rel = relDir === '' ? entry.name : `${relDir}/${entry.name}`
       if (relDir === '' && (entry.name === SKILL_FILE || entry.name === DISABLED_SKILL_FILE)) continue
@@ -169,25 +190,26 @@ function collectResources(rootDir: string, warnings: string[]): SkillResource[] 
       if (stat.isDirectory()) {
         walk(abs, rel)
       } else if (stat.isFile()) {
-        let hash: string
-        if (stat.size > MAX_HASHED_RESOURCE_BYTES) {
-          hash = `size:${stat.size}`
-        } else {
-          try {
-            hash = sha256Bytes(fs.readFileSync(abs))
-          } catch (error) {
-            warnings.push(`无法读取资源文件 ${abs}：${error instanceof Error ? error.message : String(error)}`)
-            continue
-          }
+        let bytes: Uint8Array
+        try {
+          bytes = fs.readFileSync(abs)
+        } catch (error) {
+          warnings.push(
+            `无法读取资源文件 ${abs}：${error instanceof Error ? error.message : String(error)}`
+          )
+          continue
         }
-        out.push({ path: rel, size: stat.size, hash })
+        const hash = sha256Bytes(bytes)
+        const blob = encodeBlob(bytes)
+        contents[hash] = blob
+        resources.push({ path: rel, size: bytes.length, hash, encoding: blob.encoding })
       }
     }
   }
 
-  walk(rootDir, '')
-  out.sort((a, b) => a.path.localeCompare(b.path))
-  return out
+  walk(dirPath, '')
+  resources.sort((a, b) => compareTreePaths(a.path, b.path))
+  return { resources, contents }
 }
 
 type DirContext = {
@@ -256,7 +278,9 @@ function readSkillDir(ctx: DirContext, warnings: string[]): ScannedSkill | null 
   try {
     content = fs.readFileSync(filePath, 'utf8')
   } catch (error) {
-    warnings.push(`跳过 ${dirPath}：无法读取 ${path.basename(filePath)}（${error instanceof Error ? error.message : String(error)}）`)
+    warnings.push(
+      `跳过 ${dirPath}：无法读取 ${path.basename(filePath)}（${error instanceof Error ? error.message : String(error)}）`
+    )
     return null
   }
 
@@ -264,7 +288,18 @@ function readSkillDir(ctx: DirContext, warnings: string[]): ScannedSkill | null 
   const parsed = parseSkillFile(content)
   const name = (parsed.data.name ?? '').trim() || dirName
   const description = (parsed.data.description ?? '').trim()
-  const resources = collectResources(dirPath, warnings)
+  const hash = sha256Text(content)
+  const skillBlob: BlobData = { encoding: 'utf8', data: content }
+  const collected = collectResources(dirPath, warnings)
+
+  const contents: Record<string, BlobData> = { [hash]: skillBlob, ...collected.contents }
+  const skillFile: TreeFile = {
+    path: SKILL_FILE,
+    hash,
+    size: byteLength(content),
+    encoding: 'utf8'
+  }
+  const files = normalizeTreeFiles([skillFile, ...collected.resources])
 
   return {
     id: makeSkillId(source, botId, dirName),
@@ -282,10 +317,13 @@ function readSkillDir(ctx: DirContext, warnings: string[]): ScannedSkill | null 
     fileIsSymlink: lstatSafe(filePath)?.isSymbolicLink() ?? false,
     enabled,
     content,
-    hash: sha256Text(content),
+    hash,
     size: byteLength(content),
     mtimeMs: fileStat?.mtimeMs ?? 0,
-    resources,
+    resources: collected.resources,
+    files,
+    treeHash: computeTreeHash(files),
+    contents,
     frontmatter: parsed.data
   }
 }

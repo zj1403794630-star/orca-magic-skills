@@ -1,10 +1,10 @@
 // Draft records live in the plugin's own storage, isolated from the active skill directory
-// until published. This module only moves JSON; content checks live in risk.ts.
-import type { DraftInfo, StoredDraft } from '../types'
+// until published. A draft is based on the whole active directory tree; only SKILL.md is edited.
+import type { DraftInfo, FileChange, StoredDraft } from '../types'
 import { diffLines } from './diff'
 import { analyzeSkillContent } from './risk'
-import type { StoreLike } from './history'
-import { sha256Text } from './text'
+import type { StoreLike } from './store'
+import { byteLength, sha256Text } from './text'
 
 export const DRAFT_STORAGE_PREFIX = 'sp.draft.'
 
@@ -30,6 +30,7 @@ export async function loadDraft(store: StoreLike, skillId: string): Promise<Stor
     content: raw.content,
     note: raw.note,
     baseHash: raw.baseHash,
+    baseTreeHash: typeof raw.baseTreeHash === 'string' ? raw.baseTreeHash : '',
     updatedAt: raw.updatedAt
   }
 }
@@ -43,6 +44,7 @@ export async function saveDraftRecord(
     content: draft.content,
     note: draft.note,
     baseHash: draft.baseHash,
+    baseTreeHash: draft.baseTreeHash,
     updatedAt: draft.updatedAt
   })
 }
@@ -53,19 +55,36 @@ export async function clearDraft(store: StoreLike, skillId: string): Promise<voi
 
 export function buildDraftInfo(
   draft: StoredDraft,
-  activeContent: string,
-  activeHash: string,
+  active: { content: string; hash: string; treeHash: string },
   dirName: string
 ): DraftInfo {
   const hash = sha256Text(draft.content)
+  const issues = analyzeSkillContent(draft.content, { dirName })
+  const diff = diffLines(active.content, draft.content)
+  const fileChanges: FileChange[] =
+    hash === active.hash
+      ? []
+      : [
+          {
+            path: 'SKILL.md',
+            type: 'modified',
+            oldHash: active.hash,
+            newHash: hash,
+            oldSize: byteLength(active.content),
+            newSize: byteLength(draft.content),
+            diff
+          }
+        ]
   return {
     content: draft.content,
     note: draft.note,
     baseHash: draft.baseHash,
+    baseTreeHash: draft.baseTreeHash,
     updatedAt: draft.updatedAt,
     hash,
-    issues: analyzeSkillContent(draft.content, { dirName }),
-    diff: diffLines(activeContent, draft.content),
-    baseMatchesActive: draft.baseHash === activeHash
+    issues,
+    diff,
+    fileChanges,
+    baseMatchesActive: draft.baseTreeHash === active.treeHash
   }
 }

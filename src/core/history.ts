@@ -1,19 +1,25 @@
-import type { SkillResource, StoredDraft, VersionOrigin, VersionSummary } from '../types'
+// Version snapshots cover the whole skill directory tree. File contents live in the
+// content-addressed blob store (blobs.ts); version records keep the tree manifest.
+import type {
+  BlobData,
+  StoredDraft,
+  TreeFile,
+  TreeSnapshot,
+  VersionOrigin,
+  VersionSummary
+} from '../types'
+import { loadBlobsForFiles, storeBlobsForFiles } from './blobs'
 import { SkillPanelError } from './errors'
 import { analyzeSkillContent, blockingIssues } from './risk'
+import type { StoreLike } from './store'
 import { byteLength, sha256Text, shortHash } from './text'
+import { computeTreeHash, normalizeTreeFiles, summarizeTreeDelta } from './tree'
 
-/** The slice of `orca.storage` (or an in-memory double) the history keeps its snapshots in. */
-export type StoreLike = {
-  get(key: string): Promise<unknown>
-  set(key: string, value: unknown): Promise<void>
-  delete(key: string): Promise<void>
-}
+export type { StoreLike } from './store'
 
-export type StoredVersion = VersionSummary & { resources: SkillResource[] }
+export type StoredVersion = VersionSummary & { files: TreeFile[] }
 
 const VERSIONS_PREFIX = 'sp.versions.'
-const CONTENT_PREFIX = 'sp.content.'
 
 function encodeKey(id: string): string {
   return encodeURIComponent(id)
@@ -21,10 +27,6 @@ function encodeKey(id: string): string {
 
 export function versionsStorageKey(skillId: string): string {
   return `${VERSIONS_PREFIX}${encodeKey(skillId)}`
-}
-
-export function contentStorageKey(skillId: string, versionId: string): string {
-  return `${CONTENT_PREFIX}${encodeKey(skillId)}.${encodeKey(versionId)}`
 }
 
 function isStoredVersion(value: unknown): value is StoredVersion {
@@ -42,12 +44,18 @@ function isStoredVersion(value: unknown): value is StoredVersion {
 export async function loadStoredVersions(store: StoreLike, skillId: string): Promise<StoredVersion[]> {
   const raw = await store.get(versionsStorageKey(skillId))
   if (!Array.isArray(raw)) return []
-  return raw.filter(isStoredVersion).map((version) => ({
-    ...version,
-    size: typeof version.size === 'number' ? version.size : 0,
-    fileCount: typeof version.fileCount === 'number' ? version.fileCount : 0,
-    resources: Array.isArray(version.resources) ? version.resources : []
-  }))
+  return raw.filter(isStoredVersion).map((version) => {
+    const files = normalizeTreeFiles(Array.isArray(version.files) ? version.files : [])
+    const skillFile = files.find((file) => file.path === 'SKILL.md')
+    return {
+      ...version,
+      hash: skillFile?.hash ?? version.hash,
+      size: skillFile?.size ?? (typeof version.size === 'number' ? version.size : 0),
+      treeHash: files.length > 0 ? computeTreeHash(files) : (version.treeHash ?? ''),
+      fileCount: files.length,
+      files
+    }
+  })
 }
 
 export function toPublicVersion(version: StoredVersion): VersionSummary {
@@ -55,10 +63,11 @@ export function toPublicVersion(version: StoredVersion): VersionSummary {
     id: version.id,
     at: version.at,
     hash: version.hash,
+    treeHash: version.treeHash,
     size: version.size,
     origin: version.origin,
     note: version.note,
-    fileCount: version.fileCount
+    fileCount: version.files.length
   }
 }
 
@@ -66,43 +75,31 @@ export function toPublicVersions(versions: StoredVersion[]): VersionSummary[] {
   return versions.map(toPublicVersion)
 }
 
-export async function getVersionContent(
+/** Loads a version's file manifest and all of its file contents (from the blob store). */
+export async function loadVersionSnapshot(
   store: StoreLike,
   skillId: string,
   versionId: string
-): Promise<string | null> {
-  const raw = await store.get(contentStorageKey(skillId, versionId))
-  return typeof raw === 'string' ? raw : null
+): Promise<{ version: StoredVersion; snapshot: TreeSnapshot }> {
+  const versions = await loadStoredVersions(store, skillId)
+  const version = versions.find((item) => item.id === versionId)
+  if (!version) throw new SkillPanelError('not_found', `找不到版本 ${versionId}`)
+  const contents = await loadBlobsForFiles(store, version.files)
+  return {
+    version,
+    snapshot: { files: version.files, treeHash: version.treeHash, contents }
+  }
 }
 
-export function resourcesEqual(a: SkillResource[], b: SkillResource[]): boolean {
-  if (a.length !== b.length) return false
-  const sortedA = [...a].sort((x, y) => x.path.localeCompare(y.path))
-  const sortedB = [...b].sort((x, y) => x.path.localeCompare(y.path))
-  for (let i = 0; i < sortedA.length; i++) {
-    const x = sortedA[i]
-    const y = sortedB[i]
-    if (x.path !== y.path || x.hash !== y.hash || x.size !== y.size) return false
+/** Newest recorded version whose whole-tree hash equals the active directory's tree. */
+export function findActiveVersionId(
+  versions: { id: string; treeHash: string }[],
+  activeTreeHash: string
+): string | null {
+  for (let i = versions.length - 1; i >= 0; i--) {
+    if (versions[i].treeHash === activeTreeHash) return versions[i].id
   }
-  return true
-}
-
-export function summarizeResourceDelta(
-  before: SkillResource[],
-  after: SkillResource[]
-): string {
-  const beforeMap = new Map(before.map((r) => [r.path, r.hash]))
-  const afterMap = new Map(after.map((r) => [r.path, r.hash]))
-  let added = 0
-  let removed = 0
-  let changed = 0
-  for (const [p, h] of afterMap) {
-    if (!beforeMap.has(p)) added++
-    else if (beforeMap.get(p) !== h) changed++
-  }
-  for (const p of beforeMap.keys()) if (!afterMap.has(p)) removed++
-  if (added === 0 && removed === 0 && changed === 0) return '资源文件无变化'
-  return `资源文件变化：新增 ${added}、修改 ${changed}、删除 ${removed}`
+  return null
 }
 
 function makeVersionId(existing: Set<string>, hash: string, at: number): string {
@@ -117,43 +114,63 @@ function makeVersionId(existing: Set<string>, hash: string, at: number): string 
 }
 
 export type AppendVersionInput = {
-  content: string
-  hash?: string
-  resources: SkillResource[]
+  files: TreeFile[]
+  contents: Record<string, BlobData>
   origin: VersionOrigin
   note: string
   at: number
   existing?: StoredVersion[]
 }
 
+/** Stores missing file blobs and appends a whole-directory version snapshot. */
 export async function appendVersion(
   store: StoreLike,
   skillId: string,
   input: AppendVersionInput
 ): Promise<StoredVersion> {
   const versions = input.existing ?? (await loadStoredVersions(store, skillId))
-  const ids = new Set(versions.map((v) => v.id))
-  const hash = input.hash ?? sha256Text(input.content)
-  const id = makeVersionId(ids, hash, input.at)
+  const files = normalizeTreeFiles(input.files)
+  const skillFile = files.find((file) => file.path === 'SKILL.md')
+  if (!skillFile) {
+    throw new SkillPanelError('invalid_params', '版本快照缺少 SKILL.md，无法记录版本。')
+  }
+  const ids = new Set(versions.map((version) => version.id))
+  const id = makeVersionId(ids, skillFile.hash, input.at)
   const version: StoredVersion = {
     id,
     at: input.at,
-    hash,
-    size: byteLength(input.content),
+    hash: skillFile.hash,
+    treeHash: computeTreeHash(files),
+    size: skillFile.size,
     origin: input.origin,
     note: input.note,
-    fileCount: input.resources.length,
-    resources: input.resources
+    fileCount: files.length,
+    files
   }
-  await store.set(contentStorageKey(skillId, id), input.content)
+  await storeBlobsForFiles(store, files, input.contents)
   await store.set(versionsStorageKey(skillId), [...versions, version])
   return version
 }
 
+export async function annotateVersion(
+  store: StoreLike,
+  skillId: string,
+  versionId: string,
+  note: string
+): Promise<StoredVersion> {
+  const versions = await loadStoredVersions(store, skillId)
+  const index = versions.findIndex((version) => version.id === versionId)
+  if (index === -1) throw new SkillPanelError('not_found', `找不到版本 ${versionId}`)
+  const updated: StoredVersion = { ...versions[index], note: note.trim() }
+  versions[index] = updated
+  await store.set(versionsStorageKey(skillId), versions)
+  return updated
+}
+
 export type SyncHistoryInput = {
-  content: string
-  hash: string
-  resources: SkillResource[]
+  files: TreeFile[]
+  treeHash?: string
+  contents: Record<string, BlobData>
   at: number
 }
 
@@ -169,13 +186,14 @@ export async function syncHistory(
   skillId: string,
   input: SyncHistoryInput
 ): Promise<SyncHistoryResult> {
+  const files = normalizeTreeFiles(input.files)
+  const treeHash = input.treeHash ?? computeTreeHash(files)
   const versions = await loadStoredVersions(store, skillId)
   const last = versions[versions.length - 1]
   if (!last) {
     const version = await appendVersion(store, skillId, {
-      content: input.content,
-      hash: input.hash,
-      resources: input.resources,
+      files,
+      contents: input.contents,
       origin: 'baseline',
       note: '首次扫描：基线快照',
       at: input.at,
@@ -183,48 +201,21 @@ export async function syncHistory(
     })
     return { kind: 'baseline', version, versions: [...versions, version] }
   }
-  const contentChanged = last.hash !== input.hash
-  const resourcesChanged = !resourcesEqual(last.resources, input.resources)
-  if (!contentChanged && !resourcesChanged) return { kind: 'unchanged', versions }
+  if (last.treeHash === treeHash) return { kind: 'unchanged', versions }
 
-  const parts = [contentChanged ? '检测到外部修改' : 'SKILL.md 未变']
-  if (resourcesChanged) parts.push(summarizeResourceDelta(last.resources, input.resources))
+  const lastSkill = last.files.find((file) => file.path === 'SKILL.md')
+  const skillFile = files.find((file) => file.path === 'SKILL.md')
+  const contentChanged = Boolean(lastSkill && skillFile && lastSkill.hash !== skillFile.hash)
+  const note = `${contentChanged ? '检测到外部修改' : 'SKILL.md 未变'}；${summarizeTreeDelta(last.files, files)}`
   const version = await appendVersion(store, skillId, {
-    content: input.content,
-    hash: input.hash,
-    resources: input.resources,
+    files,
+    contents: input.contents,
     origin: 'external',
-    note: parts.join('；'),
+    note,
     at: input.at,
     existing: versions
   })
   return { kind: 'external', version, versions: [...versions, version] }
-}
-
-export async function annotateVersion(
-  store: StoreLike,
-  skillId: string,
-  versionId: string,
-  note: string
-): Promise<StoredVersion> {
-  const versions = await loadStoredVersions(store, skillId)
-  const index = versions.findIndex((v) => v.id === versionId)
-  if (index === -1) throw new SkillPanelError('not_found', `找不到版本 ${versionId}`)
-  const updated: StoredVersion = { ...versions[index], note: note.trim() }
-  versions[index] = updated
-  await store.set(versionsStorageKey(skillId), versions)
-  return updated
-}
-
-/** Newest recorded version whose SKILL.md hash equals the active directory's content. */
-export function findActiveVersionId(
-  versions: { id: string; hash: string }[],
-  activeHash: string
-): string | null {
-  for (let i = versions.length - 1; i >= 0; i--) {
-    if (versions[i].hash === activeHash) return versions[i].id
-  }
-  return null
 }
 
 export type CommitPublishInput = {
@@ -233,24 +224,24 @@ export type CommitPublishInput = {
   dirName: string
   /** The draft about to become the active SKILL.md. */
   draft: StoredDraft
-  /** Live active file content right now (the file publishing will replace). */
-  currentDiskContent: string
-  currentDiskResources: SkillResource[]
+  /** Live active directory tree right now (the tree publishing will replace). */
+  current: TreeSnapshot
   note: string
   at: number
-  write: (content: string) => void | Promise<void>
+  applyTree: (target: TreeSnapshot, current: TreeSnapshot) => void | Promise<void>
 }
 
 export type CommitPublishResult = {
   version: StoredVersion
   backupVersion?: StoredVersion
   versions: StoredVersion[]
+  target: TreeSnapshot
 }
 
 /**
- * Publishes a draft into the active directory: validates risk checks and that the active file
- * is still the draft's base, snapshots the current active version if it is not recorded yet,
- * writes the draft content and records the publish as a version.
+ * Publishes a draft: validates risk checks and that the whole active directory still equals the
+ * draft's base tree, snapshots the current active version if not recorded yet, applies the new
+ * directory tree (SKILL.md replaced, resources kept), and records the publish as a version.
  */
 export async function commitPublish(input: CommitPublishInput): Promise<CommitPublishResult> {
   const errors = blockingIssues(analyzeSkillContent(input.draft.content, { dirName: input.dirName }))
@@ -260,26 +251,55 @@ export async function commitPublish(input: CommitPublishInput): Promise<CommitPu
       `草稿未通过风险检查：${errors.map((issue) => issue.message).join('；')}`
     )
   }
-  const currentHash = sha256Text(input.currentDiskContent)
-  if (input.draft.baseHash !== currentHash) {
+  const currentFiles = normalizeTreeFiles(input.current.files)
+  const currentTreeHash = computeTreeHash(currentFiles)
+  if (input.draft.baseTreeHash !== currentTreeHash) {
     throw new SkillPanelError(
       'conflict',
-      '生效目录中的 SKILL.md 在草稿保存后已被修改，已拒绝发布；请刷新后基于最新内容重新保存草稿或丢弃草稿。'
+      '生效目录在草稿保存后已发生变化（SKILL.md 或资源文件被修改），已拒绝发布；请刷新后重新保存草稿或丢弃草稿。'
     )
   }
+  const currentSkill = currentFiles.find((file) => file.path === 'SKILL.md')
   const newHash = sha256Text(input.draft.content)
-  if (newHash === currentHash) {
+  if (currentSkill && newHash === currentSkill.hash) {
     throw new SkillPanelError('invalid_params', '草稿内容与当前生效内容相同，无需发布。')
+  }
+
+  const newSkillFile: TreeFile = {
+    path: 'SKILL.md',
+    hash: newHash,
+    size: byteLength(input.draft.content),
+    encoding: 'utf8'
+  }
+  const newFiles = normalizeTreeFiles([
+    ...currentFiles.filter((file) => file.path !== 'SKILL.md'),
+    newSkillFile
+  ])
+  const newTreeHash = computeTreeHash(newFiles)
+  if (newTreeHash === currentTreeHash) {
+    throw new SkillPanelError('invalid_params', '草稿内容与当前生效内容相同，无需发布。')
+  }
+  const target: TreeSnapshot = {
+    files: newFiles,
+    treeHash: newTreeHash,
+    contents: {
+      ...input.current.contents,
+      [newHash]: { encoding: 'utf8', data: input.draft.content }
+    }
+  }
+  const currentSnapshot: TreeSnapshot = {
+    files: currentFiles,
+    treeHash: currentTreeHash,
+    contents: input.current.contents
   }
 
   let versions = await loadStoredVersions(input.store, input.skillId)
   let backupVersion: StoredVersion | undefined
   const last = versions[versions.length - 1]
-  if (!last || last.hash !== currentHash) {
+  if (!last || last.treeHash !== currentTreeHash) {
     backupVersion = await appendVersion(input.store, input.skillId, {
-      content: input.currentDiskContent,
-      hash: currentHash,
-      resources: input.currentDiskResources,
+      files: currentFiles,
+      contents: input.current.contents,
       origin: last ? 'backup' : 'baseline',
       note: '发布前自动快照当前生效版本',
       at: input.at,
@@ -287,28 +307,27 @@ export async function commitPublish(input: CommitPublishInput): Promise<CommitPu
     })
     versions = [...versions, backupVersion]
   }
-  await input.write(input.draft.content)
+  await input.applyTree(target, currentSnapshot)
   const version = await appendVersion(input.store, input.skillId, {
-    content: input.draft.content,
-    hash: newHash,
-    resources: input.currentDiskResources,
+    files: newFiles,
+    contents: target.contents,
     origin: 'publish',
     note: input.note.trim() || input.draft.note.trim() || '发布草稿',
     at: input.at,
     existing: versions
   })
-  return { version, backupVersion, versions: [...versions, version] }
+  return { version, backupVersion, versions: [...versions, version], target }
 }
 
 export type CommitRollbackInput = {
   store: StoreLike
   skillId: string
   versionId: string
-  currentDiskContent: string
-  currentDiskResources: SkillResource[]
+  /** Live active directory tree right now. */
+  current: TreeSnapshot
   note: string
   at: number
-  write: (content: string) => void | Promise<void>
+  applyTree: (target: TreeSnapshot, current: TreeSnapshot) => void | Promise<void>
 }
 
 export type CommitRollbackResult = {
@@ -317,33 +336,46 @@ export type CommitRollbackResult = {
   target: StoredVersion
   targetLabel: string
   versions: StoredVersion[]
+  snapshot: TreeSnapshot
 }
 
+/**
+ * Restores the whole skill directory to a recorded version's snapshot (files added, modified
+ * and removed), auto-preserving the current directory first when it is not recorded yet.
+ */
 export async function commitRollback(input: CommitRollbackInput): Promise<CommitRollbackResult> {
   const versions = await loadStoredVersions(input.store, input.skillId)
   if (versions.length === 0) {
     throw new SkillPanelError('not_found', '该技能还没有任何版本快照，无法回退。')
   }
-  const targetIndex = versions.findIndex((v) => v.id === input.versionId)
+  const targetIndex = versions.findIndex((version) => version.id === input.versionId)
   if (targetIndex === -1) throw new SkillPanelError('not_found', `找不到版本 ${input.versionId}`)
   const target = versions[targetIndex]
-  const targetContent = await getVersionContent(input.store, input.skillId, target.id)
-  if (targetContent === null) {
-    throw new SkillPanelError('not_found', `版本 ${target.id} 的内容快照已丢失，无法回退。`)
+  const targetContents = await loadBlobsForFiles(input.store, target.files)
+  const targetSnapshot: TreeSnapshot = {
+    files: target.files,
+    treeHash: target.treeHash,
+    contents: targetContents
   }
-  const currentHash = sha256Text(input.currentDiskContent)
-  if (currentHash === target.hash) {
-    throw new SkillPanelError('invalid_params', '当前磁盘内容与该版本一致，无需回退。')
+
+  const currentFiles = normalizeTreeFiles(input.current.files)
+  const currentTreeHash = computeTreeHash(currentFiles)
+  if (currentTreeHash === target.treeHash) {
+    throw new SkillPanelError('invalid_params', '当前技能目录内容与该版本一致，无需回退。')
+  }
+  const currentSnapshot: TreeSnapshot = {
+    files: currentFiles,
+    treeHash: currentTreeHash,
+    contents: input.current.contents
   }
 
   let working = [...versions]
   let backupVersion: StoredVersion | undefined
   const last = working[working.length - 1]
-  if (!last || last.hash !== currentHash) {
+  if (!last || last.treeHash !== currentTreeHash) {
     backupVersion = await appendVersion(input.store, input.skillId, {
-      content: input.currentDiskContent,
-      hash: currentHash,
-      resources: input.currentDiskResources,
+      files: currentFiles,
+      contents: input.current.contents,
       origin: 'backup',
       note: '回退前自动保留当前版本',
       at: input.at,
@@ -352,12 +384,11 @@ export async function commitRollback(input: CommitRollbackInput): Promise<Commit
     working.push(backupVersion)
   }
 
-  await input.write(targetContent)
+  await input.applyTree(targetSnapshot, currentSnapshot)
   const targetLabel = `v${targetIndex + 1}`
   const version = await appendVersion(input.store, input.skillId, {
-    content: targetContent,
-    hash: target.hash,
-    resources: target.resources,
+    files: target.files,
+    contents: targetContents,
     origin: 'rollback',
     note: input.note.trim() || `回退到 ${targetLabel}（${shortHash(target.hash, 6)}）`,
     at: input.at,
@@ -369,33 +400,33 @@ export async function commitRollback(input: CommitRollbackInput): Promise<Commit
     backupVersion,
     target,
     targetLabel,
-    versions: working
+    versions: working,
+    snapshot: targetSnapshot
   }
 }
 
 export type RecordCurrentInput = {
   store: StoreLike
   skillId: string
-  content: string
-  resources: SkillResource[]
+  snapshot: TreeSnapshot
   note: string
   at: number
 }
 
-/** Records the current disk content as a new version when it differs from the newest snapshot. */
+/** Records the current directory tree as a new version when it differs from the newest snapshot. */
 export async function recordCurrentVersion(input: RecordCurrentInput): Promise<StoredVersion> {
+  const files = normalizeTreeFiles(input.snapshot.files)
+  const treeHash = computeTreeHash(files)
   const versions = await loadStoredVersions(input.store, input.skillId)
-  const hash = sha256Text(input.content)
   const last = versions[versions.length - 1]
-  if (last && last.hash === hash && resourcesEqual(last.resources, input.resources)) {
-    throw new SkillPanelError('invalid_params', '当前内容与最新版本一致，无需记录。')
+  if (last && last.treeHash === treeHash) {
+    throw new SkillPanelError('invalid_params', '当前目录内容与最新版本一致，无需记录。')
   }
   return appendVersion(input.store, input.skillId, {
-    content: input.content,
-    hash,
-    resources: input.resources,
+    files,
+    contents: input.snapshot.contents,
     origin: last ? 'manual' : 'baseline',
-    note: input.note.trim() || (last ? '记录当前磁盘内容' : '首次扫描：基线快照'),
+    note: input.note.trim() || (last ? '记录当前目录内容' : '首次扫描：基线快照'),
     at: input.at,
     existing: versions
   })

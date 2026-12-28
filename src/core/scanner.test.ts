@@ -3,6 +3,7 @@ import * as path from 'node:path'
 import { assert, test } from 'orca/testing'
 import { createTempWorkspace } from '../test-fixtures'
 import { listBots, makeSkillId, parseSkillId, samePath, scanSkills } from './scanner'
+import { computeTreeHash } from './tree'
 
 test('scans global skills, bot private skills, disabled skills and resources', async () => {
   const ws = createTempWorkspace()
@@ -101,6 +102,50 @@ test('skill ids round-trip and malformed ids are rejected', () => {
   assert.deepEqual(parseSkillId('bot/bot-3/beta'), { source: 'bot', botId: 'bot-3', dirName: 'beta' })
   assert.equal(parseSkillId('bot/bot-3'), null)
   assert.equal(parseSkillId('weird'), null)
+})
+
+test('builds a whole-directory manifest with content hashes, encodings and tree hash', () => {
+  const ws = createTempWorkspace()
+  try {
+    const dir = ws.addSkill({ scope: 'global' }, 'tree-demo', { name: 'tree-demo', body: '# tree\n' })
+    ws.writeFile(dir, 'scripts/run.sh', '#!/bin/sh\necho v1\n')
+    ws.writeFile(dir, 'nested/deep/note.txt', 'deep note\n')
+    const binary = new Uint8Array([0, 1, 2, 255, 254])
+    fs.mkdirSync(path.join(dir, 'assets'), { recursive: true })
+    fs.writeFileSync(path.join(dir, 'assets', 'logo.bin'), binary)
+
+    const first = scanSkills(ws)
+    const skill = first.skills[0]
+    assert.deepEqual(
+      skill.files.map((file) => file.path),
+      ['SKILL.md', 'assets/logo.bin', 'nested/deep/note.txt', 'scripts/run.sh']
+    )
+    assert.deepEqual(
+      skill.resources.map((resource) => resource.path),
+      ['assets/logo.bin', 'nested/deep/note.txt', 'scripts/run.sh']
+    )
+    const binaryEntry = skill.files.find((file) => file.path === 'assets/logo.bin')
+    assert.equal(binaryEntry?.encoding, 'base64')
+    assert.equal(binaryEntry?.size, binary.length)
+    assert.equal(binaryEntry?.hash.length, 64)
+    assert.equal(skill.files.find((file) => file.path === 'scripts/run.sh')?.encoding, 'utf8')
+    assert.equal(skill.contents[binaryEntry!.hash]?.encoding, 'base64')
+    assert.equal(skill.treeHash.length, 64)
+    assert.equal(skill.treeHash, computeTreeHash(skill.files))
+    const skillFile = skill.files.find((file) => file.path === 'SKILL.md')!
+    assert.equal(skillFile.hash, skill.hash)
+    assert.equal(skill.contents[skillFile.hash]?.data, skill.content)
+
+    // A resource-only edit changes the tree hash while the SKILL.md hash stays the same.
+    ws.writeFile(dir, 'scripts/run.sh', '#!/bin/sh\necho v2\n')
+    const second = scanSkills(ws)
+    const changed = second.skills[0]
+    assert.equal(changed.hash, skill.hash)
+    assert.notEqual(changed.treeHash, skill.treeHash)
+    assert.match(changed.contents[changed.files.find((f) => f.path === 'scripts/run.sh')!.hash]!.data, /echo v2/)
+  } finally {
+    ws.cleanup()
+  }
 })
 
 test('missing roots return an empty scan without throwing', () => {

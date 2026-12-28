@@ -45,6 +45,7 @@ import type {
   DiffResponse,
   DiffResult,
   DraftInfo,
+  FileChange,
   Provenance,
   RefreshResult,
   Relation,
@@ -109,7 +110,7 @@ const graphExpandedAtom = atom<{ root: string; keys: string[] }>('sp.graphExpand
   keys: []
 })
 
-type EditDraft = { skillId: string; baseHash: string; content: string; note: string }
+type EditDraft = { skillId: string; baseHash: string; baseTreeHash: string; content: string; note: string }
 
 type CreateForm = {
   scope: SkillSource
@@ -125,6 +126,7 @@ type ConfirmAction =
       kind: 'saveDraft'
       skillId: string
       baseHash: string
+      baseTreeHash: string
       content: string
       note: string
       label: string
@@ -401,6 +403,7 @@ function startEdit(skill: SkillSummary): void {
   set(editDraftAtom, {
     skillId: skill.id,
     baseHash: current?.summary.hash ?? skill.hash,
+    baseTreeHash: current?.summary.treeHash ?? skill.treeHash,
     content: current?.draft?.content ?? current?.content ?? '',
     note: current?.draft?.note ?? ''
   })
@@ -497,8 +500,14 @@ async function runPendingCheck(skillId: string): Promise<void> {
   await loadHistoryDetail(skillId, false)
   const detail = read(historyDetailAtom)
   if (!detail) return
-  if (detail.pendingChange) set(noticeAtom, '检测到未记录的修改，请查看下方差异。')
-  else if (detail.pendingResourcesChanged) set(noticeAtom, '仅资源文件与最新快照不一致。')
+  if (detail.pendingChange) {
+    set(
+      noticeAtom,
+      detail.pendingFileChanges.length > 0
+        ? `检测到未记录的文件变化（${detail.pendingFileChanges.length} 个文件），请查看下方差异。`
+        : '检测到未记录的修改，请查看下方差异。'
+    )
+  } else if (detail.pendingResourcesChanged) set(noticeAtom, '仅资源文件与最新快照不一致。')
   else set(noticeAtom, '磁盘当前内容与最新快照一致。')
 }
 
@@ -511,9 +520,9 @@ function describeConfirm(action: ConfirmAction): string {
   const skillName = (id: string) => state?.skills.find((skill) => skill.id === id)?.name ?? id
   switch (action.kind) {
     case 'saveDraft':
-      return `将把编辑内容保存为「${skillName(action.skillId)}」的草稿：只写入插件存储，不修改生效目录，运行中的旧会话与新会话都不会读到它。之后还需要「发布草稿」才会写入生效目录（仅对新会话生效）。基准哈希 ${action.baseHash.slice(0, 8)}；变更说明：${action.note.trim() || '（无）'}。保存前会再次校验生效目录内容是否被外部修改。`
+      return `将把编辑内容保存为「${skillName(action.skillId)}」的草稿：只写入插件存储，不修改生效目录，运行中的旧会话与新会话都不会读到它。之后还需要「发布草稿」才会写入生效目录（仅对新会话生效）。草稿以当前整棵技能目录为基准（目录树哈希 ${action.baseTreeHash.slice(0, 8)}）；变更说明：${action.note.trim() || '（无）'}。保存前会再次校验生效目录（SKILL.md 与资源文件）是否被外部修改。`
     case 'publish':
-      return `将把草稿发布到「${action.skillName}」的生效目录（写入 SKILL.md）。发布前会自动快照当前生效版本（若尚未快照），发布本身记录为新版本。发布只对新会话生效：运行中的旧会话不受影响，之后新启动的会话才会加载新版本；请确认下方风险检查与差异预览。`
+      return `将把草稿发布到「${action.skillName}」的生效目录（写入 SKILL.md，整目录快照包含 SKILL.md 与全部资源文件）。发布前会自动快照当前生效版本（若尚未快照），发布本身记录为新版本。发布只对新会话生效：运行中的旧会话不受影响，之后新启动的会话才会加载新版本；请确认下方风险检查与差异预览。`
     case 'discardDraft':
       return `将丢弃「${action.skillName}」已保存的草稿（只删除插件存储里的草稿，不影响生效目录与版本历史）。`
     case 'toggle':
@@ -523,7 +532,7 @@ function describeConfirm(action: ConfirmAction): string {
     case 'delete':
       return `将把「${skillName(action.skillId)}」的整个目录移动到所在技能根目录的 .trash 回收站（不会硬删除），并自动保留当前版本快照。之后可在回收站中恢复；删除只对新会话生效。`
     case 'rollback':
-      return `将把「${skillName(action.skillId)}」的 SKILL.md 回退到 ${action.versionLabel}。回退前会自动保留当前版本（若当前磁盘内容尚未快照），回退本身也会记录为新版本。回退会立即写入生效目录，仅对新会话生效（运行中的旧会话不受影响）；已有草稿会保留但其基准可能变为过期。`
+      return `将把「${skillName(action.skillId)}」的整个技能目录回退到 ${action.versionLabel} 快照（SKILL.md 与全部资源文件：该版本中修改/新增的文件恢复，该版本不存在的文件会被删除）。回退前会自动快照当前目录（若尚未记录），回退本身也会记录为新版本。回退会立即写入生效目录，仅对新会话生效（运行中的旧会话不受影响）；已有草稿会保留但其基准可能变为过期。`
     case 'record':
       return `将把「${skillName(action.skillId)}」当前磁盘上的 SKILL.md 记录为新版本${action.note.trim() ? `，说明：${action.note.trim()}` : ''}（只更新版本快照，不修改生效目录）。`
     case 'annotate': {
@@ -563,6 +572,7 @@ async function executeConfirm(): Promise<void> {
       await plugin.request('skills.saveDraft', {
         id: action.skillId,
         baseHash: action.baseHash,
+        baseTreeHash: action.baseTreeHash,
         content: action.content,
         note: action.note
       })
@@ -1136,7 +1146,8 @@ function renderSkillDetail(state: RefreshResult, detail: SkillDetail | null): Or
             <Row gap="xs" wrap align="center">
               <Badge tone="success">当前生效版本：{activeLabel}</Badge>
               <Text size="xs" muted>
-                生效文件 {skill.enabled ? 'SKILL.md' : 'SKILL.md.disabled'} · 哈希 {skill.hash.slice(0, 10)}
+                生效文件 {skill.enabled ? 'SKILL.md' : 'SKILL.md.disabled'} · SKILL.md 哈希{' '}
+                {skill.hash.slice(0, 10)} · 目录树哈希 {skill.treeHash.slice(0, 10)}
               </Text>
             </Row>
             <Row gap="xs" wrap align="center">
@@ -1267,7 +1278,7 @@ function renderEditor(skill: SkillSummary, detail: SkillDetail | null, draft: Ed
   const issues = analyzeSkillContent(draft.content, { dirName: skill.dirName })
   const errors = issues.filter((issue) => issue.level === 'error')
   const warnings = issues.filter((issue) => issue.level === 'warning')
-  const stale = detail !== null && detail.summary.hash !== draft.baseHash
+  const stale = detail !== null && detail.summary.treeHash !== draft.baseTreeHash
   return (
     <Stack gap="sm">
       <Textarea
@@ -1321,7 +1332,7 @@ function renderEditor(skill: SkillSummary, detail: SkillDetail | null, draft: Ed
           {stale ? (
             <Callout tone="warning" icon="warning" title="草稿基准已过期">
               <Text size="xs">
-                生效目录内容在草稿保存后已变化；保存草稿会以当前生效内容为基准并更新草稿。
+                生效目录在编辑期间已变化（SKILL.md 或资源文件被外部修改）；保存草稿会以当前整棵目录为基准并更新草稿。
               </Text>
             </Callout>
           ) : null}
@@ -1356,6 +1367,7 @@ function renderEditor(skill: SkillSummary, detail: SkillDetail | null, draft: Ed
               kind: 'saveDraft',
               skillId: skill.id,
               baseHash: current.baseHash,
+              baseTreeHash: current.baseTreeHash,
               content: current.content,
               note: current.note,
               label: `保存「${skill.name}」的草稿`
@@ -1415,7 +1427,7 @@ function renderDraftCard(skill: SkillSummary, detail: SkillDetail, draft: DraftI
         {!draft.baseMatchesActive ? (
           <Callout tone="danger" icon="error" title="生效目录内容已变化，草稿基准过期">
             <Text size="xs">
-              生效目录的 SKILL.md 在草稿保存后被修改，当前不能发布（避免覆盖新内容）。请「继续编辑草稿」并重新保存（会以最新生效内容为基准），或丢弃草稿。
+              生效目录在草稿保存后被修改（SKILL.md 或资源文件发生了变化），当前不能发布（避免覆盖新内容）。请「继续编辑草稿」并重新保存（会以最新整棵目录为基准），或丢弃草稿。
             </Text>
           </Callout>
         ) : null}
@@ -1434,26 +1446,26 @@ function renderDraftCard(skill: SkillSummary, detail: SkillDetail, draft: DraftI
             <Text weight="semibold" size="xs">
               草稿与当前生效内容差异
             </Text>
-            {draft.diff.identical ? (
+            {draft.fileChanges.length === 0 ? (
               <Badge tone="success">内容一致</Badge>
             ) : (
               <>
-                <Badge tone="success">+{draft.diff.adds}</Badge>
-                <Badge tone="danger">-{draft.diff.dels}</Badge>
+                <Badge tone="warning">{draft.fileChanges.length} 个文件变化</Badge>
+                {!draft.diff.identical ? (
+                  <>
+                    <Badge tone="success">+{draft.diff.adds}</Badge>
+                    <Badge tone="danger">-{draft.diff.dels}</Badge>
+                  </>
+                ) : null}
               </>
             )}
           </Row>
-          {draft.diff.identical ? (
+          {draft.fileChanges.length === 0 ? (
             <Text size="xs" muted>
               草稿内容与生效内容相同，无需发布。
             </Text>
           ) : (
-            <CodeView
-              code={draft.diff.unified}
-              label="草稿 diff（生效内容 → 草稿）"
-              wrap
-              maxHeight="md"
-            />
+            renderFileChangesList(draft.fileChanges)
           )}
         </Stack>
         <Row gap="xs" wrap align="center">
@@ -1553,12 +1565,17 @@ function renderSkillContent(
       )}
 
       {detail.pendingChange || detail.pendingResourcesChanged ? (
-        <Callout tone="warning" icon="warning">
-          <Text size="xs">
-            {detail.pendingChange
-              ? '生效目录内容与最新版本快照不一致（可能是外部改动）。可到「版本与变更」查看差异并记录为新版本。'
-              : '资源文件清单与最新版本快照不一致。可到「版本与变更」记录为新版本。'}
-          </Text>
+        <Callout tone="warning" icon="warning" title="生效目录与最新版本快照不一致">
+          <Stack gap="xs">
+            <Text size="xs">
+              {detail.pendingDiff
+                ? '生效目录的 SKILL.md 与最新快照不同（可能是外部改动）。可到「版本与变更」查看逐文件差异并记录为新版本。'
+                : 'SKILL.md 未变，但资源文件与最新快照不同（可能是外部改动）。可到「版本与变更」查看并记录为新版本。'}
+            </Text>
+            {detail.pendingFileChanges.length > 0
+              ? renderFileChangesList(detail.pendingFileChanges)
+              : null}
+          </Stack>
         </Callout>
       ) : null}
 
@@ -1757,7 +1774,7 @@ function renderHistoryDetail(state: RefreshResult, detail: SkillDetail): OrcaNod
             与最新快照检测
           </Text>
           <Text muted size="xs">
-            对比磁盘当前 SKILL.md 与最新版本快照（{latestLabel}，哈希 {latest?.hash.slice(0, 10) ?? '-'}）；外部目录改动也会在此显示差异，并可记录为新版本。
+            对比磁盘当前技能目录（SKILL.md 与全部资源文件）与最新版本快照（{latestLabel}，SKILL.md 哈希 {latest?.hash.slice(0, 10) ?? '-'}，目录树哈希 {latest?.treeHash.slice(0, 10) ?? '-'}）；外部目录改动也会在此显示文件级差异，并可记录为新版本。
           </Text>
           <Row gap="xs" wrap>
             <Button
@@ -1773,17 +1790,22 @@ function renderHistoryDetail(state: RefreshResult, detail: SkillDetail): OrcaNod
             <Callout tone="warning" icon="warning" title="检测到未记录的修改">
               <Stack gap="xs">
                 <Text size="xs">
-                  {detail.pendingChange
-                    ? `磁盘当前 SKILL.md 内容与最新快照不同${pending ? `（+${pending.adds} / -${pending.dels} 行）` : ''}。`
-                    : '资源文件清单与最新快照不一致（SKILL.md 内容未变）。'}
+                  {detail.pendingDiff
+                    ? `磁盘当前 SKILL.md 内容与最新快照不同${pending ? `（+${pending.adds} / -${pending.dels} 行）` : ''}，共 ${detail.pendingFileChanges.length} 个文件有差异。`
+                    : `SKILL.md 未变，但资源文件与最新快照不同（${detail.pendingFileChanges.length} 个文件变化）。`}
                 </Text>
+                {detail.pendingFileChanges.length > 0
+                  ? renderFileChangesList(detail.pendingFileChanges)
+                  : null}
                 {pending && !pending.identical ? (
-                  <CodeView
-                    code={pending.unified}
-                    label="当前磁盘内容 vs 最新快照（unified diff）"
-                    wrap
-                    maxHeight="md"
-                  />
+                  <Collapsible title="SKILL.md 行级差异" defaultOpen>
+                    <CodeView
+                      code={pending.unified}
+                      label="当前磁盘内容 vs 最新快照（unified diff）"
+                      wrap
+                      maxHeight="md"
+                    />
+                  </Collapsible>
                 ) : null}
                 <Input
                   label="记录说明（可选）"
@@ -1971,30 +1993,139 @@ function renderHistoryDetail(state: RefreshResult, detail: SkillDetail): OrcaNod
   )
 }
 
+function fileChangeStats(fileChanges: FileChange[]): {
+  added: number
+  modified: number
+  removed: number
+  adds: number
+  dels: number
+} {
+  let added = 0
+  let modified = 0
+  let removed = 0
+  let adds = 0
+  let dels = 0
+  for (const change of fileChanges) {
+    if (change.type === 'added') added++
+    else if (change.type === 'removed') removed++
+    else modified++
+    if (change.diff) {
+      adds += change.diff.adds
+      dels += change.diff.dels
+    }
+  }
+  return { added, modified, removed, adds, dels }
+}
+
+function renderFileChangesList(fileChanges: FileChange[]): OrcaNode {
+  if (fileChanges.length === 0) {
+    return (
+      <Text size="xs" muted>
+        无文件变化
+      </Text>
+    )
+  }
+  return (
+    <Stack gap="xs">
+      {fileChanges.map((change) => {
+        const badge =
+          change.type === 'added'
+            ? { label: '新增', tone: 'success' as Tone }
+            : change.type === 'removed'
+              ? { label: '删除', tone: 'danger' as Tone }
+              : { label: '修改', tone: 'warning' as Tone }
+        const sizeText =
+          change.type === 'added'
+            ? `${change.newSize ?? 0} 字节`
+            : change.type === 'removed'
+              ? `原 ${change.oldSize ?? 0} 字节`
+              : `${change.oldSize ?? 0} → ${change.newSize ?? 0} 字节`
+        return (
+          <Box
+            key={`fc-${change.type}-${change.path}`}
+            background="muted"
+            radius="sm"
+            padding="xs"
+          >
+            <Stack gap="xs">
+              <Row gap="xs" wrap align="center">
+                <Badge tone={badge.tone}>{badge.label}</Badge>
+                <Text size="xs" weight="medium">
+                  {change.path}
+                </Text>
+                <Text size="xs" muted>
+                  {sizeText}
+                </Text>
+                {change.type === 'modified' && change.binary ? (
+                  <Badge tone="neutral">二进制</Badge>
+                ) : null}
+                {change.diff && !change.diff.identical ? (
+                  <>
+                    <Badge tone="success">+{change.diff.adds}</Badge>
+                    <Badge tone="danger">-{change.diff.dels}</Badge>
+                  </>
+                ) : null}
+              </Row>
+              {change.type === 'modified' && change.binary ? (
+                <Text size="xs" muted>
+                  二进制文件内容已变化（哈希 {change.oldHash?.slice(0, 8)} →{' '}
+                  {change.newHash?.slice(0, 8)}），不显示行级 diff。
+                </Text>
+              ) : null}
+              {change.diff && !change.diff.identical ? (
+                <Collapsible
+                  title={`${change.path} 行级差异`}
+                  description={`+${change.diff.adds} 行 / -${change.diff.dels} 行`}
+                  defaultOpen={change.path === 'SKILL.md'}
+                >
+                  <CodeView
+                    code={change.diff.unified}
+                    label={`${change.path}（unified diff）`}
+                    wrap
+                    maxHeight="md"
+                  />
+                </Collapsible>
+              ) : null}
+            </Stack>
+          </Box>
+        )
+      })}
+    </Stack>
+  )
+}
+
 function renderDiffResult(response: DiffResponse): OrcaNode {
+  const fileChanges = response.fileChanges ?? []
+  const stats = fileChangeStats(fileChanges)
+  const overallIdentical = fileChanges.length === 0 && response.diff.identical
   return (
     <Stack gap="xs">
       <Row gap="xs" wrap align="center">
         <Text size="xs" muted>
           {response.fromLabel} → {response.toLabel}
         </Text>
-        {response.diff.identical ? (
-          <Badge tone="success">内容一致</Badge>
+        {overallIdentical ? (
+          <Badge tone="success">目录内容一致</Badge>
         ) : (
           <>
-            <Badge tone="success">+{response.diff.adds}</Badge>
-            <Badge tone="danger">-{response.diff.dels}</Badge>
+            {stats.added > 0 ? <Badge tone="success">新增文件 {stats.added}</Badge> : null}
+            {stats.modified > 0 ? <Badge tone="warning">修改文件 {stats.modified}</Badge> : null}
+            {stats.removed > 0 ? <Badge tone="danger">删除文件 {stats.removed}</Badge> : null}
+            {stats.adds > 0 ? <Badge tone="success">+{stats.adds}</Badge> : null}
+            {stats.dels > 0 ? <Badge tone="danger">-{stats.dels}</Badge> : null}
           </>
         )}
       </Row>
-      {response.diff.identical ? (
+      {overallIdentical ? (
         <Text muted size="xs">
-          两个对象的 SKILL.md 内容完全相同。
+          两个对象的技能目录内容完全相同（SKILL.md 与全部资源文件）。
         </Text>
+      ) : fileChanges.length > 0 ? (
+        renderFileChangesList(fileChanges)
       ) : (
         <CodeView
           code={response.diff.unified}
-          label="差异（unified diff）"
+          label="SKILL.md 差异（unified diff）"
           wrap
           maxHeight="md"
         />

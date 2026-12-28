@@ -1,6 +1,15 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
-import type { Provenance, RootConfig, ShareMode, StoredDraft, TrashEntry } from '../types'
+import type {
+  BlobData,
+  Provenance,
+  RootConfig,
+  ShareMode,
+  StoredDraft,
+  TreeSnapshot,
+  TrashEntry
+} from '../types'
+import { blobToBytes, blobToText } from './blobCodec'
 import { clearDraft, loadDraft, saveDraftRecord } from './drafts'
 import { SkillPanelError } from './errors'
 import {
@@ -26,6 +35,7 @@ import {
 } from './scanner'
 import { normalizeSkillName } from './sharing'
 import { normalizeNewlines, serializeSkillFile, sha256Text } from './text'
+import { diffTreeFiles } from './tree'
 
 export const TRASH_STORAGE_KEY = 'sp.trash'
 export const PROVENANCE_PREFIX = 'sp.provenance.'
@@ -121,10 +131,6 @@ export async function readProvenance(store: StoreLike, skillId: string): Promise
   return isProvenance(raw) ? raw : undefined
 }
 
-export async function removeProvenance(store: StoreLike, skillId: string): Promise<void> {
-  await store.delete(provenanceKey(skillId))
-}
-
 export async function loadTrash(store: StoreLike): Promise<TrashEntry[]> {
   const raw = await store.get(TRASH_STORAGE_KEY)
   if (!Array.isArray(raw)) return []
@@ -162,6 +168,11 @@ export function resolveSkill(config: RootConfig, skillId: string): ScannedSkill 
   return skill
 }
 
+/** The live on-disk snapshot of a scanned skill (manifest + all file contents). */
+export function snapshotOf(skill: ScannedSkill): TreeSnapshot {
+  return { files: skill.files, treeHash: skill.treeHash, contents: skill.contents }
+}
+
 function rootForSkill(config: RootConfig, skill: ScannedSkill): string {
   if (skill.source === 'global') {
     assertInside(config.globalSkillsDir, skill.dirPath, '技能目录')
@@ -173,18 +184,15 @@ function rootForSkill(config: RootConfig, skill: ScannedSkill): string {
   return bot.skillsDir
 }
 
-function writeSkillFile(filePath: string, fileIsSymlink: boolean, content: string): void {
-  if (fileIsSymlink) {
-    fs.writeFileSync(filePath, content, { encoding: 'utf8' })
-    return
-  }
+function writeFileAtomic(filePath: string, data: string | Uint8Array): void {
   const dir = path.dirname(filePath)
   const temp = path.join(
     dir,
     `.skillpanel-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.tmp`
   )
   try {
-    fs.writeFileSync(temp, content, { encoding: 'utf8' })
+    if (typeof data === 'string') fs.writeFileSync(temp, data, 'utf8')
+    else fs.writeFileSync(temp, data)
     fs.renameSync(temp, filePath)
   } catch (error) {
     try {
@@ -194,6 +202,119 @@ function writeSkillFile(filePath: string, fileIsSymlink: boolean, content: strin
     }
     throw error
   }
+}
+
+function writeSkillFile(filePath: string, fileIsSymlink: boolean, content: string): void {
+  if (fileIsSymlink) {
+    fs.writeFileSync(filePath, content, 'utf8')
+    return
+  }
+  writeFileAtomic(filePath, content)
+}
+
+function ensureDirectoryInside(base: string, dir: string): void {
+  assertInside(base, dir, '目标目录')
+  if (normalizeForCompare(base) === normalizeForCompare(dir)) return
+  const rel = path.relative(base, dir)
+  if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) return
+  let current = base
+  for (const part of rel.split(path.sep)) {
+    if (part === '' || part === '.') continue
+    current = path.join(current, part)
+    const stat = lstatSafe(current)
+    if (!stat) {
+      fs.mkdirSync(current)
+      continue
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      fs.rmSync(current, { recursive: true, force: true })
+      fs.mkdirSync(current)
+    }
+  }
+}
+
+function pruneEmptyDirs(root: string): void {
+  let entries: fs.Dirent[]
+  try {
+    entries = fs.readdirSync(root, { withFileTypes: true })
+  } catch {
+    return
+  }
+  for (const entry of entries) {
+    if (entry.name.startsWith('.')) continue
+    const abs = path.join(root, entry.name)
+    const stat = lstatSafe(abs)
+    if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) continue
+    pruneEmptyDirs(abs)
+    let children: string[]
+    try {
+      children = fs.readdirSync(abs)
+    } catch {
+      continue
+    }
+    if (children.length === 0) {
+      try {
+        fs.rmdirSync(abs)
+      } catch {
+        // Not empty any more or already gone.
+      }
+    }
+  }
+}
+
+/**
+ * Makes the skill directory match `target` (computed from `current`): removes files missing
+ * from the target, writes added and modified files from the snapshot blobs (preserving
+ * binary content), keeps the enabled/disabled file name, and prunes emptied directories.
+ * Dot files and dot directories are never touched.
+ */
+export function applyTreeToDisk(skill: ScannedSkill, target: TreeSnapshot, current: TreeSnapshot): void {
+  const root = skill.dirPath
+  const activeFileName = skill.enabled ? SKILL_FILE : DISABLED_SKILL_FILE
+  const physicalPath = (logicalPath: string): string => {
+    if (logicalPath === SKILL_FILE) return path.join(root, activeFileName)
+    const dest = path.join(root, ...logicalPath.split('/'))
+    assertInside(root, dest, '目标文件')
+    return dest
+  }
+
+  const delta = diffTreeFiles(current.files, target.files)
+
+  for (const removed of delta.removed) {
+    if (removed.path === SKILL_FILE) continue
+    const dest = physicalPath(removed.path)
+    const stat = lstatSafe(dest)
+    if (!stat) continue
+    if (stat.isDirectory()) fs.rmSync(dest, { recursive: true, force: true })
+    else fs.rmSync(dest, { force: true })
+  }
+
+  const toWrite = [
+    ...delta.added.map((file) => file),
+    ...delta.modified.map((entry) => entry.newFile)
+  ]
+  for (const file of toWrite) {
+    const blob: BlobData | undefined = target.contents[file.hash]
+    if (!blob) {
+      throw new SkillPanelError('not_found', `缺少快照文件内容，无法写入：${file.path}`)
+    }
+    if (file.path === SKILL_FILE) {
+      const text = blobToText(blob)
+      if (text === null) {
+        throw new SkillPanelError('invalid_params', 'SKILL.md 快照内容不是文本，无法写入。')
+      }
+      writeSkillFile(skill.filePath, skill.fileIsSymlink, text)
+      continue
+    }
+    const dest = physicalPath(file.path)
+    ensureDirectoryInside(root, path.dirname(dest))
+    const existing = lstatSafe(dest)
+    if (existing && existing.isDirectory()) fs.rmSync(dest, { recursive: true, force: true })
+    const data = blob.encoding === 'utf8' ? blob.data : blobToBytes(blob)
+    writeFileAtomic(dest, data)
+  }
+
+  pruneEmptyDirs(root)
 }
 
 function skillSourceLabel(skill: { source: 'global' | 'bot'; botName?: string; botId?: string }): string {
@@ -215,7 +336,7 @@ export function createSkill(
   config: RootConfig,
   input: CreateSkillInput,
   now: number
-): { skillId: string; dirPath: string; filePath: string; content: string; resources: [] } {
+): { skillId: string; dirPath: string; filePath: string; content: string } {
   const dirName = validateDirName(input.dirName)
   let root: string
   if (input.scope === 'global') {
@@ -257,8 +378,7 @@ export function createSkill(
     skillId: makeSkillId(input.scope, input.botId, dirName),
     dirPath,
     filePath: path.join(dirPath, SKILL_FILE),
-    content,
-    resources: []
+    content
   }
 }
 
@@ -266,6 +386,8 @@ export type SaveDraftInput = {
   id: string
   /** Hash of the active SKILL.md the editor was showing. */
   baseHash: string
+  /** Tree hash of the whole active skill directory the editor was showing. */
+  baseTreeHash: string
   content: string
   note: string
 }
@@ -292,10 +414,10 @@ export async function saveDraftForSkill(
       `内容未通过风险检查：${errors.map((issue) => issue.message).join('；')}`
     )
   }
-  if (input.baseHash !== skill.hash) {
+  if (input.baseTreeHash !== skill.treeHash || input.baseHash !== skill.hash) {
     throw new SkillPanelError(
       'conflict',
-      '生效目录中的 SKILL.md 已被外部修改，请刷新并重新打开编辑后再保存草稿。'
+      '生效目录在查看后已被外部修改（SKILL.md 或资源文件），请刷新并重新打开编辑后再保存草稿。'
     )
   }
   if (sha256Text(content) === skill.hash) {
@@ -305,6 +427,7 @@ export async function saveDraftForSkill(
     content,
     note: (input.note ?? '').trim(),
     baseHash: input.baseHash,
+    baseTreeHash: input.baseTreeHash,
     updatedAt: now
   }
   await saveDraftRecord(store, skill.id, draft)
@@ -323,8 +446,9 @@ export type PublishDraftInput = {
 }
 
 /**
- * Publishes the stored draft into the active skill directory. The active file is snapshotted
- * first (when not already recorded), then replaced; only sessions started afterwards load it.
+ * Publishes the stored draft into the active skill directory (whole-tree snapshot): validates
+ * the active directory still equals the draft's base tree, snapshots the current tree if not
+ * recorded, writes the draft SKILL.md while keeping resource files, and records a version.
  */
 export async function publishDraftForSkill(
   config: RootConfig,
@@ -339,17 +463,16 @@ export async function publishDraftForSkill(
   }
   const root = rootForSkill(config, skill)
   assertInside(root, skill.filePath, 'SKILL.md 路径')
-  const diskContent = fs.readFileSync(skill.filePath, 'utf8')
+  const current = snapshotOf(skill)
   const result = await commitPublish({
     store,
     skillId: skill.id,
     dirName: skill.dirName,
     draft,
-    currentDiskContent: diskContent,
-    currentDiskResources: skill.resources,
+    current,
     note: input.note ?? draft.note,
     at: now,
-    write: (content) => writeSkillFile(skill.filePath, skill.fileIsSymlink, content)
+    applyTree: (target, currentSnapshot) => applyTreeToDisk(skill, target, currentSnapshot)
   })
   await clearDraft(store, skill.id)
   return { ...result, filePath: skill.filePath }
@@ -394,11 +517,10 @@ export async function deleteSkill(
 
   const versions = await loadStoredVersions(store, skill.id)
   const last = versions[versions.length - 1]
-  if (!last || last.hash !== skill.hash) {
+  if (!last || last.treeHash !== skill.treeHash) {
     await appendVersion(store, skill.id, {
-      content: skill.content,
-      hash: skill.hash,
-      resources: skill.resources,
+      files: skill.files,
+      contents: skill.contents,
       origin: last ? 'backup' : 'baseline',
       note: last ? '删除前自动保留当前版本' : '删除前自动保留当前版本（基线）',
       at: now,
@@ -496,9 +618,6 @@ export async function shareSkill(
   if (source.source === 'bot' && source.botId === targetBot.id) {
     throw new SkillPanelError('invalid_params', '不能把技能共享给同一个 bot。')
   }
-  if (source.source === 'global' && source.isSymlink) {
-    // Sharing a symlinked global skill links/copies its real target; that is fine.
-  }
 
   const targetSkillsDir = targetBot.skillsDir
   assertInside(config.botsDir, targetSkillsDir, '目标 bot 的 skills 目录')
@@ -532,7 +651,7 @@ export async function shareSkill(
         dereference: true,
         filter: (from) => {
           const base = path.basename(from)
-          return base !== '.git' && base !== DISABLED_SKILL_FILE
+          return !base.startsWith('.') && base !== DISABLED_SKILL_FILE
         }
       })
       const copiedSkillFile = path.join(dest, SKILL_FILE)
@@ -563,9 +682,8 @@ export async function shareSkill(
   await store.set(provenanceKey(targetSkillId), provenance)
   const modeLabel = input.mode === 'symlink' ? '软链接' : '复制'
   const version = await appendVersion(store, targetSkillId, {
-    content: source.content,
-    hash: source.hash,
-    resources: source.resources,
+    files: source.files,
+    contents: source.contents,
     origin: 'import',
     note: `从 ${source.name}（${skillSourceLabel(source)}）${modeLabel}而来`,
     at: now
@@ -579,6 +697,10 @@ export type RollbackInput = {
   note: string
 }
 
+/**
+ * Restores the whole skill directory to a recorded version snapshot: files added, modified and
+ * removed are all applied; the current directory is snapshotted first when not recorded yet.
+ */
 export async function rollbackSkill(
   config: RootConfig,
   store: StoreLike,
@@ -587,17 +709,16 @@ export async function rollbackSkill(
 ): Promise<CommitRollbackResult & { filePath: string }> {
   const skill = resolveSkill(config, input.id)
   const root = rootForSkill(config, skill)
-  assertInside(root, skill.filePath, 'SKILL.md 路径')
-  const diskContent = fs.readFileSync(skill.filePath, 'utf8')
+  assertInside(root, skill.dirPath, '技能目录')
+  const current = snapshotOf(skill)
   const result = await commitRollback({
     store,
     skillId: skill.id,
     versionId: input.versionId,
-    currentDiskContent: diskContent,
-    currentDiskResources: skill.resources,
+    current,
     note: input.note ?? '',
     at: now,
-    write: (content) => writeSkillFile(skill.filePath, skill.fileIsSymlink, content)
+    applyTree: (target, currentSnapshot) => applyTreeToDisk(skill, target, currentSnapshot)
   })
   return { ...result, filePath: skill.filePath }
 }
@@ -613,8 +734,7 @@ export async function recordSkillVersion(
   return recordCurrentVersion({
     store,
     skillId: skill.id,
-    content: skill.content,
-    resources: skill.resources,
+    snapshot: snapshotOf(skill),
     note,
     at: now
   })
