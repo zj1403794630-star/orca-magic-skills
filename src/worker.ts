@@ -1,63 +1,47 @@
 // The plugin's own worker. Orca starts it on the panel's first plugin.request and transpiles
 // this file when it loads: no build step. It runs in a Node.js process on the Orca host with the
 // user's file permissions, so it can read and write the skill directories directly; every write
-// handler below is only reached after the panel's explicit confirmation step.
+// to a skill directory happens only when the person publishes a pending proposal.
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import './protocol'
-import { buildDraftInfo, loadDraft } from './core/drafts'
+import { createStoreLike } from './core/store'
 import { errorMessage, SkillPanelError } from './core/errors'
-import {
-  createSkill,
-  deleteSkill,
-  discardDraftForSkill,
-  loadTrash,
-  publishDraftForSkill,
-  readProvenance,
-  recordSkillVersion,
-  restoreTrash,
-  rollbackSkill,
-  saveDraftForSkill,
-  shareSkill,
-  snapshotOf,
-  toggleSkill
-} from './core/fsops'
+import { loadTrash, readProvenance, recordSkillVersion, snapshotOf } from './core/fsops'
 import {
   annotateVersion,
-  appendVersion,
   findActiveVersionId,
   loadStoredVersions,
   loadVersionSnapshot,
   syncHistory,
   toPublicVersion,
   toPublicVersions,
-  type StoredVersion,
-  type StoreLike
+  type StoredVersion
 } from './core/history'
+import {
+  buildProposalSummaries,
+  createProposal,
+  discardProposal,
+  loadProposals,
+  proposalSkillCounts,
+  publishProposal
+} from './core/proposals'
 import { deriveRelations } from './core/relations'
 import { defaultRoots, parseRoots, scanSkills, type ScannedSkill } from './core/scanner'
 import { buildSharingGroups } from './core/sharing'
-import { byteLength, sha256Text, shortHash } from './core/text'
+import { shortHash } from './core/text'
 import { buildTreeDiff } from './core/treeDiff'
 import type {
+  CreateProposalInput,
   Provenance,
   RefreshResult,
   RootConfig,
   SkillDetail,
   SkillSummary,
-  StoredDraft,
   TreeSnapshot
 } from './types'
 
 /** Storage key a check scenario or test can seed to point the worker at fixture directories. */
 export const ROOTS_STORAGE_KEY = 'sp.config'
-
-function storeOf(orca: OrcaWorkerApi): StoreLike {
-  return {
-    get: (key) => orca.storage.get(key),
-    set: (key, value) => orca.storage.set(key, value as JsonValue),
-    delete: (key) => orca.storage.delete(key)
-  }
-}
 
 /** Drops `undefined` fields so answers are plain JSON in every runtime (mock host validates it). */
 function toPlainJson<T>(value: T): T {
@@ -80,11 +64,16 @@ function requireString(value: unknown, field: string): string {
   return value
 }
 
+function proposalTargetId(proposal: { kind: string; skillId?: string; sourceId?: string }): string | null {
+  if (proposal.kind === 'share') return proposal.sourceId ?? null
+  return proposal.skillId ?? null
+}
+
 function toSummary(
   skill: ScannedSkill,
   versions: StoredVersion[],
   provenance: Provenance | undefined,
-  draft: StoredDraft | null
+  pendingProposalCount: number
 ): SkillSummary {
   const latest = versions[versions.length - 1]
   const activeVersionId = findActiveVersionId(versions, skill.treeHash)
@@ -103,6 +92,7 @@ function toSummary(
     symlinkTarget: skill.symlinkTarget,
     fileIsSymlink: skill.fileIsSymlink,
     enabled: skill.enabled,
+    disabledLocation: skill.disabledLocation,
     hash: skill.hash,
     treeHash: skill.treeHash,
     size: skill.size,
@@ -113,15 +103,14 @@ function toSummary(
     latestVersionAt: latest?.at,
     changedSinceSnapshot: latest ? latest.treeHash !== skill.treeHash : true,
     activeVersionId: activeVersionId ?? undefined,
-    hasDraft: draft !== null,
-    draftUpdatedAt: draft?.updatedAt,
+    pendingProposalCount,
     provenance
   }
 }
 
 async function buildRefresh(
   config: RootConfig,
-  store: StoreLike,
+  store: ReturnType<typeof createStoreLike>,
   now: number
 ): Promise<RefreshResult> {
   const scan = scanSkills(config)
@@ -138,17 +127,21 @@ async function buildRefresh(
     if (synced.kind === 'external') externalRecorded++
   }
 
+  const rawProposals = await loadProposals(store)
+  const proposals = await buildProposalSummaries(config, store, rawProposals, scan)
+  const pendingCounts = proposalSkillCounts(proposals)
+
   const skills: SkillSummary[] = []
   for (const skill of scan.skills) {
     const versions = await loadStoredVersions(store, skill.id)
     const provenance = await readProvenance(store, skill.id)
-    const draft = await loadDraft(store, skill.id)
-    skills.push(toSummary(skill, versions, provenance, draft))
+    skills.push(toSummary(skill, versions, provenance, pendingCounts.get(skill.id) ?? 0))
   }
 
   return {
     skills,
     bots: scan.bots,
+    proposals,
     sharing: buildSharingGroups(skills),
     relations: deriveRelations(scan.skills),
     trash: await loadTrash(store),
@@ -162,7 +155,7 @@ async function buildRefresh(
 
 async function buildDetail(
   config: RootConfig,
-  store: StoreLike,
+  store: ReturnType<typeof createStoreLike>,
   id: string
 ): Promise<SkillDetail> {
   const scan = scanSkills(config)
@@ -172,7 +165,10 @@ async function buildDetail(
   }
   const versions = await loadStoredVersions(store, skill.id)
   const provenance = await readProvenance(store, skill.id)
-  const storedDraft = await loadDraft(store, skill.id)
+  const rawProposals = await loadProposals(store)
+  const pendingProposalCount = rawProposals.filter(
+    (proposal) => proposalTargetId(proposal) === skill.id
+  ).length
   const latest = versions[versions.length - 1]
   const pendingChange = Boolean(latest && latest.treeHash !== skill.treeHash)
   let pendingDiff = null
@@ -185,17 +181,10 @@ async function buildDetail(
   }
   const pendingResourcesChanged = Boolean(latest && latest.hash === skill.hash && pendingChange)
   return {
-    summary: toSummary(skill, versions, provenance, storedDraft),
+    summary: toSummary(skill, versions, provenance, pendingProposalCount),
     content: skill.content,
     resources: skill.resources,
     versions: toPublicVersions(versions),
-    draft: storedDraft
-      ? buildDraftInfo(
-          storedDraft,
-          { content: skill.content, hash: skill.hash, treeHash: skill.treeHash },
-          skill.dirName
-        )
-      : null,
     provenance,
     pendingChange,
     pendingDiff,
@@ -211,7 +200,7 @@ function versionLabel(versions: StoredVersion[], index: number): string {
 type DiffSide = { label: string; hash: string; snapshot: TreeSnapshot }
 
 async function resolveDiffSide(
-  store: StoreLike,
+  store: ReturnType<typeof createStoreLike>,
   skill: ScannedSkill,
   versions: StoredVersion[],
   ref: string
@@ -231,7 +220,7 @@ async function resolveDiffSide(
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
-  const store = storeOf(orca)
+  const store = createStoreLike(orca.storage)
   let cachedConfig: RootConfig | null = null
 
   async function config(): Promise<RootConfig> {
@@ -256,112 +245,44 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   )
 
-  orca.panels.handle('skills.create', async (input) =>
+  orca.panels.handle('proposal.create', async (input) =>
     guard(async () => {
-      const dirName = requireString(input?.dirName, 'dirName')
-      const scope = input?.scope === 'bot' ? 'bot' : input?.scope === 'global' ? 'global' : null
-      if (!scope) throw new SkillPanelError('invalid_params', '请选择技能范围（全局或某个 bot）。')
-      const cfg = await config()
-      const now = Date.now()
-      const created = createSkill(
-        cfg,
-        {
-          scope,
-          botId: input.botId,
-          dirName,
-          name: input.name,
-          description: input.description,
-          content: input.content,
-          note: input.note
-        },
-        now
-      )
-      const createdHash = sha256Text(created.content)
-      await appendVersion(store, created.skillId, {
-        files: [
-          {
-            path: 'SKILL.md',
-            hash: createdHash,
-            size: byteLength(created.content),
-            encoding: 'utf8'
-          }
-        ],
-        contents: { [createdHash]: { encoding: 'utf8', data: created.content } },
-        origin: 'create',
-        note: (input.note ?? '').trim() || '新建技能',
-        at: now
-      })
-      changed('create')
-      return { id: created.skillId }
-    })
-  )
-
-  orca.panels.handle('skills.saveDraft', async (input) =>
-    guard(async () => {
-      const id = requireString(input?.id, 'id')
-      const baseHash = requireString(input?.baseHash, 'baseHash')
-      const baseTreeHash = requireString(input?.baseTreeHash, 'baseTreeHash')
-      const content = requireString(input?.content, 'content')
-      const note = typeof input?.note === 'string' ? input.note : ''
-      const cfg = await config()
-      const draft = await saveDraftForSkill(
-        cfg,
+      if (typeof input !== 'object' || input === null) {
+        throw new SkillPanelError('invalid_params', '缺少提案参数。')
+      }
+      const proposal = await createProposal(
+        await config(),
         store,
-        { id, baseHash, baseTreeHash, content, note },
+        input as CreateProposalInput,
         Date.now()
       )
-      changed('draft-save')
-      return {
-        id,
-        draftHash: sha256Text(draft.content),
-        updatedAt: draft.updatedAt
-      }
+      changed('proposal-create')
+      return { id: proposal.id }
     })
   )
 
-  orca.panels.handle('skills.publishDraft', async (input) =>
+  orca.panels.handle('proposal.discard', async (input) =>
     guard(async () => {
       const id = requireString(input?.id, 'id')
-      const note = typeof input?.note === 'string' ? input.note : ''
-      const cfg = await config()
-      const result = await publishDraftForSkill(cfg, store, { id, note }, Date.now())
-      changed('publish')
-      return {
-        id,
-        versionId: result.version.id,
-        backupVersionId: result.backupVersion?.id
-      }
-    })
-  )
-
-  orca.panels.handle('skills.discardDraft', async (input) =>
-    guard(async () => {
-      const id = requireString(input?.id, 'id')
-      await discardDraftForSkill(store, id)
-      changed('draft-discard')
+      await discardProposal(store, id)
+      changed('proposal-discard')
       return { id }
     })
   )
 
-  orca.panels.handle('skills.setEnabled', async (input) =>
+  orca.panels.handle('proposal.publish', async (input) =>
     guard(async () => {
       const id = requireString(input?.id, 'id')
-      if (typeof input?.enabled !== 'boolean') {
-        throw new SkillPanelError('invalid_params', '缺少参数 enabled。')
+      const note = typeof input?.note === 'string' ? input.note : undefined
+      const result = await publishProposal(await config(), store, { id, note }, Date.now())
+      changed('proposal-publish')
+      return {
+        id: result.proposal.id,
+        kind: result.proposal.kind,
+        versionId: result.versionId,
+        backupVersionId: result.backupVersionId,
+        message: result.message
       }
-      const result = toggleSkill(await config(), id, input.enabled)
-      changed('toggle')
-      return { id, enabled: result.enabled }
-    })
-  )
-
-  orca.panels.handle('skills.delete', async (input) =>
-    guard(async () => {
-      const id = requireString(input?.id, 'id')
-      const cfg = await config()
-      const entry = await deleteSkill(cfg, store, id, Date.now())
-      changed('delete')
-      return { trashId: entry.trashId }
     })
   )
 
@@ -400,22 +321,6 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   )
 
-  orca.panels.handle('history.rollback', async (input) =>
-    guard(async () => {
-      const id = requireString(input?.id, 'id')
-      const versionId = requireString(input?.versionId, 'versionId')
-      const note = typeof input?.note === 'string' ? input.note : ''
-      const cfg = await config()
-      const result = await rollbackSkill(cfg, store, { id, versionId, note }, Date.now())
-      changed('rollback')
-      return {
-        id,
-        versionId: result.version.id,
-        backupVersionId: result.backupVersion?.id
-      }
-    })
-  )
-
   orca.panels.handle('history.recordCurrent', async (input) =>
     guard(async () => {
       const id = requireString(input?.id, 'id')
@@ -424,28 +329,6 @@ export default function activate(orca: OrcaWorkerApi): void {
       const version = await recordSkillVersion(cfg, store, id, note, Date.now())
       changed('record')
       return { version: toPublicVersion(version) }
-    })
-  )
-
-  orca.panels.handle('trash.restore', async (input) =>
-    guard(async () => {
-      const trashId = requireString(input?.trashId, 'trashId')
-      const result = await restoreTrash(await config(), store, trashId)
-      changed('restore')
-      return { skillId: result.skillId }
-    })
-  )
-
-  orca.panels.handle('sharing.share', async (input) =>
-    guard(async () => {
-      const sourceId = requireString(input?.sourceId, 'sourceId')
-      const targetBotId = requireString(input?.targetBotId, 'targetBotId')
-      const mode = input?.mode === 'copy' ? 'copy' : input?.mode === 'symlink' ? 'symlink' : null
-      if (!mode) throw new SkillPanelError('invalid_params', '共享方式只能是「复制」或「软链接」。')
-      const cfg = await config()
-      const result = await shareSkill(cfg, store, { sourceId, targetBotId, mode }, Date.now())
-      changed('share')
-      return { targetSkillId: result.targetSkillId, targetPath: result.targetPath }
     })
   )
 }

@@ -52,6 +52,13 @@ export type VersionOrigin =
   | 'import'
   | 'manual'
   | 'publish'
+  | 'disable'
+  | 'enable'
+  | 'delete'
+  | 'restore'
+
+/** How a disabled skill is stored on disk. */
+export type DisabledLocation = 'disabled-dir' | 'legacy-file'
 
 /** A draft of SKILL.md kept in the plugin's own storage until the person publishes it. */
 export type StoredDraft = {
@@ -72,21 +79,6 @@ export type RiskIssue = {
   message: string
 }
 
-export type DraftInfo = {
-  content: string
-  note: string
-  baseHash: string
-  baseTreeHash: string
-  updatedAt: number
-  hash: string
-  issues: RiskIssue[]
-  /** Active SKILL.md content -> draft content. */
-  diff: DiffResult
-  /** File-level changes the draft would publish (SKILL.md is the only file a draft can edit). */
-  fileChanges: FileChange[]
-  /** The whole active skill directory still equals the draft's base tree (nothing changed outside the draft). */
-  baseMatchesActive: boolean
-}
 
 /** One file-level change between two directory snapshots. */
 export type FileChange = {
@@ -129,8 +121,10 @@ export type SkillSummary = {
   symlinkTarget?: string
   fileIsSymlink: boolean
   enabled: boolean
+  /** Set when the skill is disabled: moved to skills-disabled, or legacy SKILL.md.disabled. */
+  disabledLocation?: DisabledLocation
   hash: string
-  /** sha256 of the whole active skill directory tree (SKILL.md + all resource files). */
+  /** sha256 of the whole skill directory tree (SKILL.md + all resource files). */
   treeHash: string
   size: number
   mtimeMs: number
@@ -139,11 +133,10 @@ export type SkillSummary = {
   latestVersionId?: string
   latestVersionAt?: number
   changedSinceSnapshot: boolean
-  /** Newest recorded version whose whole-tree hash equals the active directory's tree. */
+  /** Newest recorded version whose whole-tree hash equals the skill directory's tree. */
   activeVersionId?: string
-  /** A draft exists in plugin storage and awaits publishing to the active directory. */
-  hasDraft: boolean
-  draftUpdatedAt?: number
+  /** Number of pending proposals (drafts) that target this skill. */
+  pendingProposalCount: number
   provenance?: Provenance
 }
 
@@ -168,8 +161,6 @@ export type SkillDetail = {
   content: string
   resources: SkillResource[]
   versions: VersionSummary[]
-  /** Unpublished draft stored in plugin storage (never applied to the active directory yet). */
-  draft: DraftInfo | null
   provenance?: Provenance
   /** Disk content differs from the newest recorded version. */
   pendingChange: boolean
@@ -251,6 +242,7 @@ export type TrashEntry = {
 export type RefreshResult = {
   skills: SkillSummary[]
   bots: BotInfo[]
+  proposals: ProposalSummary[]
   sharing: SharingGroup[]
   relations: Relation[]
   trash: TrashEntry[]
@@ -287,3 +279,97 @@ export type TreeSnapshot = {
   /** File contents keyed by sha256 hash. */
   contents: Record<string, BlobData>
 }
+
+export type ProposalKind =
+  | 'edit'
+  | 'create'
+  | 'share'
+  | 'disable'
+  | 'enable'
+  | 'delete'
+  | 'rollback'
+  | 'restore'
+
+type ProposalBase = {
+  id: string
+  createdAt: number
+  note: string
+}
+
+/**
+ * A pending change proposal kept in plugin storage until the person publishes it. Every write
+ * to a skill directory goes through one of these kinds.
+ */
+export type Proposal =
+  | (ProposalBase & {
+      kind: 'edit'
+      skillId: string
+      baseHash: string
+      baseTreeHash: string
+      content: string
+    })
+  | (ProposalBase & {
+      kind: 'create'
+      scope: SkillSource
+      botId?: string
+      dirName: string
+      name?: string
+      description?: string
+      content?: string
+    })
+  | (ProposalBase & {
+      kind: 'share'
+      sourceId: string
+      targetBotId: string
+      mode: ShareMode
+    })
+  | (ProposalBase & { kind: 'disable'; skillId: string })
+  | (ProposalBase & { kind: 'enable'; skillId: string })
+  | (ProposalBase & { kind: 'delete'; skillId: string })
+  | (ProposalBase & { kind: 'rollback'; skillId: string; versionId: string })
+  | (ProposalBase & { kind: 'restore'; trashId: string; skillId: string })
+
+export type CreateProposalInput =
+  | {
+      kind: 'edit'
+      skillId: string
+      baseHash: string
+      baseTreeHash: string
+      content: string
+      note?: string
+    }
+  | {
+      kind: 'create'
+      scope: SkillSource
+      botId?: string
+      dirName: string
+      name?: string
+      description?: string
+      content?: string
+      note?: string
+    }
+  | { kind: 'share'; sourceId: string; targetBotId: string; mode: ShareMode; note?: string }
+  | { kind: 'disable'; skillId: string; note?: string }
+  | { kind: 'enable'; skillId: string; note?: string }
+  | { kind: 'delete'; skillId: string; note?: string }
+  | { kind: 'rollback'; skillId: string; versionId: string; note?: string }
+  | { kind: 'restore'; trashId: string; note?: string }
+
+export type ProposalPreview = {
+  title: string
+  description: string
+  details: string[]
+  issues: RiskIssue[]
+  /** Error-level issues block publishing this proposal. */
+  blocking: boolean
+  fileChanges: FileChange[]
+  /** SKILL.md content diff when meaningful. */
+  diff: DiffResult | null
+  /** Generated or source SKILL.md text shown for create/share proposals. */
+  contentPreview?: string
+  stale: boolean
+  staleReason?: string
+  valid: boolean
+}
+
+export type ProposalSummary = Proposal & { preview: ProposalPreview }

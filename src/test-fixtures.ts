@@ -143,7 +143,7 @@ export function makeSummary(overrides: Partial<SkillSummary> & { id: string; nam
     versionCount: 1,
     changedSinceSnapshot: false,
     treeHash: `tree-${overrides.id}`,
-    hasDraft: false,
+    pendingProposalCount: 0,
     ...overrides
   }
 }

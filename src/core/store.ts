@@ -15,7 +15,8 @@ export function createStoreLike(storage: {
 }): StoreLike {
   return {
     get: (key) => storage.get(key),
-    set: (key, value) => storage.set(key, value as JsonValue),
+    set: (key, value) =>
+      storage.set(key, JSON.parse(JSON.stringify(value)) as JsonValue),
     delete: (key) => storage.delete(key)
   }
 }

@@ -10,7 +10,6 @@ import type {
   TrashEntry
 } from '../types'
 import { blobToBytes, blobToText } from './blobCodec'
-import { clearDraft, loadDraft, saveDraftRecord } from './drafts'
 import { SkillPanelError } from './errors'
 import {
   appendVersion,
@@ -27,14 +26,16 @@ import { analyzeSkillContent, blockingIssues } from './risk'
 import {
   DISABLED_SKILL_FILE,
   SKILL_FILE,
+  disabledRootFor,
   listBots,
   makeSkillId,
   parseSkillId,
+  samePath,
   scanSkills,
   type ScannedSkill
 } from './scanner'
 import { normalizeSkillName } from './sharing'
-import { normalizeNewlines, serializeSkillFile, sha256Text } from './text'
+import { byteLength, normalizeNewlines, serializeSkillFile, sha256Text } from './text'
 import { diffTreeFiles } from './tree'
 
 export const TRASH_STORAGE_KEY = 'sp.trash'
@@ -110,6 +111,30 @@ function lstatSafe(target: string): fs.Stats | null {
   }
 }
 
+/** Active + disabled roots and bot folders that skill file operations may touch. */
+export function allowedSkillRoots(config: RootConfig): string[] {
+  const roots = [config.globalSkillsDir, disabledRootFor(config.globalSkillsDir), config.botsDir]
+  return roots
+}
+
+function assertInsideSkillRoots(config: RootConfig, target: string, label: string): void {
+  if (!allowedSkillRoots(config).some((root) => isInside(root, target))) {
+    throw new SkillPanelError('invalid_params', `${label} 不在允许的技能目录内，已拒绝。`)
+  }
+}
+
+export function activeRootForSkill(config: RootConfig, skill: ScannedSkill): string {
+  if (skill.source === 'global') return config.globalSkillsDir
+  const bot = listBots(config).find((item) => item.id === skill.botId)
+  if (!bot) throw new SkillPanelError('not_found', `找不到 bot ${skill.botId ?? ''}`)
+  return bot.skillsDir
+}
+
+/** Physical file name holding the logical SKILL.md (legacy disabled skills use SKILL.md.disabled). */
+export function logicalSkillFileName(skill: { disabledLocation?: string }): string {
+  return skill.disabledLocation === 'legacy-file' ? DISABLED_SKILL_FILE : SKILL_FILE
+}
+
 function provenanceKey(skillId: string): string {
   return `${PROVENANCE_PREFIX}${encodeURIComponent(skillId)}`
 }
@@ -171,17 +196,6 @@ export function resolveSkill(config: RootConfig, skillId: string): ScannedSkill 
 /** The live on-disk snapshot of a scanned skill (manifest + all file contents). */
 export function snapshotOf(skill: ScannedSkill): TreeSnapshot {
   return { files: skill.files, treeHash: skill.treeHash, contents: skill.contents }
-}
-
-function rootForSkill(config: RootConfig, skill: ScannedSkill): string {
-  if (skill.source === 'global') {
-    assertInside(config.globalSkillsDir, skill.dirPath, '技能目录')
-    return config.globalSkillsDir
-  }
-  const bot = listBots(config).find((item) => item.id === skill.botId)
-  if (!bot) throw new SkillPanelError('not_found', `找不到 bot ${skill.botId ?? ''}`)
-  assertInside(bot.skillsDir, skill.dirPath, '技能目录')
-  return bot.skillsDir
 }
 
 function writeFileAtomic(filePath: string, data: string | Uint8Array): void {
@@ -270,7 +284,7 @@ function pruneEmptyDirs(root: string): void {
  */
 export function applyTreeToDisk(skill: ScannedSkill, target: TreeSnapshot, current: TreeSnapshot): void {
   const root = skill.dirPath
-  const activeFileName = skill.enabled ? SKILL_FILE : DISABLED_SKILL_FILE
+  const activeFileName = logicalSkillFileName(skill)
   const physicalPath = (logicalPath: string): string => {
     if (logicalPath === SKILL_FILE) return path.join(root, activeFileName)
     const dest = path.join(root, ...logicalPath.split('/'))
@@ -317,6 +331,31 @@ export function applyTreeToDisk(skill: ScannedSkill, target: TreeSnapshot, curre
   pruneEmptyDirs(root)
 }
 
+/**
+ * Pre-publish snapshot: records the current directory tree as a backup version when it is not
+ * already the newest recorded version.
+ */
+export async function ensureCurrentSnapshot(
+  store: StoreLike,
+  skill: ScannedSkill,
+  now: number
+): Promise<{ versions: StoredVersion[]; backupVersion?: StoredVersion }> {
+  const versions = await loadStoredVersions(store, skill.id)
+  const last = versions[versions.length - 1]
+  if (!last || last.treeHash !== skill.treeHash) {
+    const backup = await appendVersion(store, skill.id, {
+      files: skill.files,
+      contents: skill.contents,
+      origin: last ? 'backup' : 'baseline',
+      note: '发布前自动快照当前生效版本',
+      at: now,
+      existing: versions
+    })
+    return { versions: [...versions, backup], backupVersion: backup }
+  }
+  return { versions }
+}
+
 function skillSourceLabel(skill: { source: 'global' | 'bot'; botName?: string; botId?: string }): string {
   if (skill.source === 'global') return '全局'
   return `bot：${skill.botName ?? skill.botId ?? ''}`
@@ -337,6 +376,7 @@ export function createSkill(
   input: CreateSkillInput,
   now: number
 ): { skillId: string; dirPath: string; filePath: string; content: string } {
+  void now
   const dirName = validateDirName(input.dirName)
   let root: string
   if (input.scope === 'global') {
@@ -382,151 +422,223 @@ export function createSkill(
   }
 }
 
-export type SaveDraftInput = {
-  id: string
-  /** Hash of the active SKILL.md the editor was showing. */
+export async function createSkillWithVersion(
+  config: RootConfig,
+  store: StoreLike,
+  input: CreateSkillInput,
+  now: number
+): Promise<{ skillId: string; version: StoredVersion }> {
+  const created = createSkill(config, input, now)
+  const hash = sha256Text(created.content)
+  const version = await appendVersion(store, created.skillId, {
+    files: [
+      { path: 'SKILL.md', hash, size: byteLength(created.content), encoding: 'utf8' }
+    ],
+    contents: { [hash]: { encoding: 'utf8', data: created.content } },
+    origin: 'create',
+    note: (input.note ?? '').trim() || '新建技能',
+    at: now
+  })
+  return { skillId: created.skillId, version }
+}
+
+export type PublishEditInput = {
+  skillId: string
   baseHash: string
-  /** Tree hash of the whole active skill directory the editor was showing. */
   baseTreeHash: string
   content: string
   note: string
 }
 
 /**
- * Stores an edit as a draft in plugin storage only: the active skill directory is untouched
- * and running or new sessions keep reading the published content until the draft is published.
+ * Publishes an edit proposal into the active skill directory (whole-tree snapshot): validates
+ * the directory still equals the proposal's base tree, snapshots the current tree if not
+ * recorded, writes the new SKILL.md while keeping resource files, and records a version.
  */
-export async function saveDraftForSkill(
+export async function publishEditForSkill(
   config: RootConfig,
   store: StoreLike,
-  input: SaveDraftInput,
+  input: PublishEditInput,
   now: number
-): Promise<StoredDraft> {
-  const content = normalizeNewlines(input.content)
-  if (content.trim() === '') {
-    throw new SkillPanelError('invalid_params', 'SKILL.md 内容不能为空。')
-  }
-  const skill = resolveSkill(config, input.id)
-  const errors = blockingIssues(analyzeSkillContent(content, { dirName: skill.dirName }))
-  if (errors.length > 0) {
-    throw new SkillPanelError(
-      'invalid_params',
-      `内容未通过风险检查：${errors.map((issue) => issue.message).join('；')}`
-    )
-  }
-  if (input.baseTreeHash !== skill.treeHash || input.baseHash !== skill.hash) {
-    throw new SkillPanelError(
-      'conflict',
-      '生效目录在查看后已被外部修改（SKILL.md 或资源文件），请刷新并重新打开编辑后再保存草稿。'
-    )
-  }
-  if (sha256Text(content) === skill.hash) {
-    throw new SkillPanelError('invalid_params', '草稿内容与当前生效内容相同，无需保存。')
-  }
+): Promise<CommitPublishResult & { filePath: string }> {
+  const skill = resolveSkill(config, input.skillId)
+  assertInsideSkillRoots(config, skill.dirPath, '技能目录')
+  const current = snapshotOf(skill)
   const draft: StoredDraft = {
-    content,
-    note: (input.note ?? '').trim(),
+    content: normalizeNewlines(input.content),
+    note: input.note,
     baseHash: input.baseHash,
     baseTreeHash: input.baseTreeHash,
     updatedAt: now
   }
-  await saveDraftRecord(store, skill.id, draft)
-  return draft
-}
-
-export async function discardDraftForSkill(store: StoreLike, skillId: string): Promise<void> {
-  const parsed = parseSkillId(skillId)
-  if (!parsed) throw new SkillPanelError('invalid_params', `无效的技能标识：${skillId}`)
-  await clearDraft(store, skillId)
-}
-
-export type PublishDraftInput = {
-  id: string
-  note: string
-}
-
-/**
- * Publishes the stored draft into the active skill directory (whole-tree snapshot): validates
- * the active directory still equals the draft's base tree, snapshots the current tree if not
- * recorded, writes the draft SKILL.md while keeping resource files, and records a version.
- */
-export async function publishDraftForSkill(
-  config: RootConfig,
-  store: StoreLike,
-  input: PublishDraftInput,
-  now: number
-): Promise<CommitPublishResult & { filePath: string }> {
-  const skill = resolveSkill(config, input.id)
-  const draft = await loadDraft(store, skill.id)
-  if (!draft) {
-    throw new SkillPanelError('not_found', '该技能当前没有待发布的草稿。')
-  }
-  const root = rootForSkill(config, skill)
-  assertInside(root, skill.filePath, 'SKILL.md 路径')
-  const current = snapshotOf(skill)
   const result = await commitPublish({
     store,
     skillId: skill.id,
     dirName: skill.dirName,
     draft,
     current,
-    note: input.note ?? draft.note,
+    note: input.note,
     at: now,
     applyTree: (target, currentSnapshot) => applyTreeToDisk(skill, target, currentSnapshot)
   })
-  await clearDraft(store, skill.id)
   return { ...result, filePath: skill.filePath }
 }
 
-export function toggleSkill(config: RootConfig, skillId: string, enabled: boolean): { enabled: boolean } {
+export type DisableSkillResult = {
+  skillId: string
+  disabledPath: string
+  version: StoredVersion
+  backupVersion?: StoredVersion
+}
+
+/** Moves the whole skill directory into the sibling `<skillsRoot>-disabled` directory. */
+export async function disableSkill(
+  config: RootConfig,
+  store: StoreLike,
+  skillId: string,
+  now: number,
+  note = ''
+): Promise<DisableSkillResult> {
   const skill = resolveSkill(config, skillId)
-  const root = rootForSkill(config, skill)
-  assertInside(root, skill.dirPath, '技能目录')
-  const activePath = path.join(skill.dirPath, SKILL_FILE)
-  const disabledPath = path.join(skill.dirPath, DISABLED_SKILL_FILE)
-  if (skill.enabled === enabled) return { enabled: skill.enabled }
-  if (enabled) {
-    if (!lstatSafe(disabledPath)) {
+  if (!skill.enabled) {
+    throw new SkillPanelError('invalid_params', '该技能已经处于停用状态。')
+  }
+  assertInsideSkillRoots(config, skill.dirPath, '技能目录')
+  const activeRoot = activeRootForSkill(config, skill)
+  const disabledRoot = disabledRootFor(activeRoot)
+  const dest = path.join(disabledRoot, skill.dirName)
+  assertInside(disabledRoot, dest, '禁用目录')
+  if (lstatSafe(dest)) {
+    throw new SkillPanelError('conflict', `禁用目录中已存在同名目录：${dest}`)
+  }
+  const snap = await ensureCurrentSnapshot(store, skill, now)
+  try {
+    fs.mkdirSync(disabledRoot, { recursive: true })
+    fs.renameSync(skill.dirPath, dest)
+  } catch (error) {
+    throw new SkillPanelError(
+      'action_failed',
+      `移入禁用目录失败：${error instanceof Error ? error.message : String(error)}`
+    )
+  }
+  try {
+    const version = await appendVersion(store, skill.id, {
+      files: skill.files,
+      contents: skill.contents,
+      origin: 'disable',
+      note: note.trim() || '停用：移动到禁用目录',
+      at: now,
+      existing: snap.versions
+    })
+    return { skillId: skill.id, disabledPath: dest, version, backupVersion: snap.backupVersion }
+  } catch (error) {
+    try {
+      fs.renameSync(dest, skill.dirPath)
+    } catch {
+      // Best-effort rollback of the move.
+    }
+    throw error
+  }
+}
+
+export type EnableSkillResult = {
+  skillId: string
+  enabledPath: string
+  version: StoredVersion
+  backupVersion?: StoredVersion
+}
+
+/** Moves a disabled skill back into the active skills directory (or restores a legacy file). */
+export async function enableSkill(
+  config: RootConfig,
+  store: StoreLike,
+  skillId: string,
+  now: number,
+  note = ''
+): Promise<EnableSkillResult> {
+  const skill = resolveSkill(config, skillId)
+  if (skill.enabled) {
+    throw new SkillPanelError('invalid_params', '该技能已经处于启用状态。')
+  }
+  assertInsideSkillRoots(config, skill.dirPath, '技能目录')
+  const activeRoot = activeRootForSkill(config, skill)
+  const snap = await ensureCurrentSnapshot(store, skill, now)
+
+  if (skill.disabledLocation === 'legacy-file') {
+    const sourcePath = path.join(skill.dirPath, DISABLED_SKILL_FILE)
+    const destPath = path.join(skill.dirPath, SKILL_FILE)
+    assertInside(skill.dirPath, destPath, '技能文件')
+    if (!lstatSafe(sourcePath)) {
       throw new SkillPanelError('not_found', '找不到 SKILL.md.disabled，无法启用该技能。')
     }
-    if (lstatSafe(activePath)) {
-      throw new SkillPanelError('conflict', '目录内同时存在 SKILL.md 与 SKILL.md.disabled，请先手动处理后重试。')
+    if (lstatSafe(destPath)) {
+      throw new SkillPanelError('conflict', '目录内同时存在 SKILL.md 与 SKILL.md.disabled，无法启用。')
     }
-    fs.renameSync(disabledPath, activePath)
-  } else {
-    if (!lstatSafe(activePath)) {
-      throw new SkillPanelError('not_found', '找不到 SKILL.md，无法停用该技能。')
-    }
-    if (lstatSafe(disabledPath)) {
-      throw new SkillPanelError('conflict', '目录内已存在 SKILL.md.disabled，请先手动处理后重试。')
-    }
-    fs.renameSync(activePath, disabledPath)
+    fs.renameSync(sourcePath, destPath)
+    const version = await appendVersion(store, skill.id, {
+      files: skill.files,
+      contents: skill.contents,
+      origin: 'enable',
+      note: note.trim() || '启用：恢复 SKILL.md',
+      at: now,
+      existing: snap.versions
+    })
+    return { skillId: skill.id, enabledPath: skill.dirPath, version, backupVersion: snap.backupVersion }
   }
-  return { enabled }
+
+  const dest = path.join(activeRoot, skill.dirName)
+  assertInside(activeRoot, dest, '生效目录')
+  if (lstatSafe(dest)) {
+    throw new SkillPanelError('conflict', `生效目录中已存在同名技能目录：${dest}`)
+  }
+  try {
+    fs.mkdirSync(activeRoot, { recursive: true })
+    fs.renameSync(skill.dirPath, dest)
+  } catch (error) {
+    throw new SkillPanelError(
+      'action_failed',
+      `移回生效目录失败：${error instanceof Error ? error.message : String(error)}`
+    )
+  }
+  try {
+    const version = await appendVersion(store, skill.id, {
+      files: skill.files,
+      contents: skill.contents,
+      origin: 'enable',
+      note: note.trim() || '启用：移回生效目录',
+      at: now,
+      existing: snap.versions
+    })
+    return { skillId: skill.id, enabledPath: dest, version, backupVersion: snap.backupVersion }
+  } catch (error) {
+    try {
+      fs.renameSync(dest, skill.dirPath)
+    } catch {
+      // Best-effort rollback of the move.
+    }
+    throw error
+  }
+}
+
+export type DeleteSkillResult = {
+  entry: TrashEntry
+  version: StoredVersion
+  backupVersion?: StoredVersion
 }
 
 export async function deleteSkill(
   config: RootConfig,
   store: StoreLike,
   skillId: string,
-  now: number
-): Promise<TrashEntry> {
+  now: number,
+  note = ''
+): Promise<DeleteSkillResult> {
   const skill = resolveSkill(config, skillId)
-  const root = rootForSkill(config, skill)
-  assertInside(root, skill.dirPath, '技能目录')
+  assertInsideSkillRoots(config, skill.dirPath, '技能目录')
+  const root = path.dirname(skill.dirPath)
+  assertInsideSkillRoots(config, root, '回收站根目录')
 
-  const versions = await loadStoredVersions(store, skill.id)
-  const last = versions[versions.length - 1]
-  if (!last || last.treeHash !== skill.treeHash) {
-    await appendVersion(store, skill.id, {
-      files: skill.files,
-      contents: skill.contents,
-      origin: last ? 'backup' : 'baseline',
-      note: last ? '删除前自动保留当前版本' : '删除前自动保留当前版本（基线）',
-      at: now,
-      existing: versions
-    })
-  }
+  const snap = await ensureCurrentSnapshot(store, skill, now)
 
   const trashDir = path.join(root, '.trash')
   fs.mkdirSync(trashDir, { recursive: true })
@@ -555,26 +667,35 @@ export async function deleteSkill(
   }
   const trash = await loadTrash(store)
   await store.set(TRASH_STORAGE_KEY, [entry, ...trash])
-  return entry
+  const version = await appendVersion(store, skill.id, {
+    files: skill.files,
+    contents: skill.contents,
+    origin: 'delete',
+    note: note.trim() || '删除并移入回收站',
+    at: now,
+    existing: snap.versions
+  })
+  return { entry, version, backupVersion: snap.backupVersion }
+}
+
+export type RestoreTrashResult = {
+  skillId: string
+  restoredPath: string
+  version: StoredVersion | null
 }
 
 export async function restoreTrash(
   config: RootConfig,
   store: StoreLike,
-  trashId: string
-): Promise<{ skillId: string; restoredPath: string }> {
+  trashId: string,
+  now: number,
+  note = ''
+): Promise<RestoreTrashResult> {
   const trash = await loadTrash(store)
   const entry = trash.find((item) => item.trashId === trashId)
   if (!entry) throw new SkillPanelError('not_found', '回收站中找不到该记录。')
-  const allowedRoot = isInside(config.botsDir, entry.originalPath) || isInside(config.globalSkillsDir, entry.originalPath)
-  if (!allowedRoot) {
-    throw new SkillPanelError('invalid_params', '回收站记录的原路径不在技能目录内，已拒绝恢复。')
-  }
-  const trashAllowed =
-    isInside(config.botsDir, entry.trashPath) || isInside(config.globalSkillsDir, entry.trashPath)
-  if (!trashAllowed) {
-    throw new SkillPanelError('invalid_params', '回收站记录的备份路径不在技能目录内，已拒绝恢复。')
-  }
+  assertInsideSkillRoots(config, entry.originalPath, '回收站记录的原路径')
+  assertInsideSkillRoots(config, entry.trashPath, '回收站备份路径')
   if (!lstatSafe(entry.trashPath)) {
     throw new SkillPanelError('not_found', '回收站中的备份目录已不存在。')
   }
@@ -594,13 +715,28 @@ export async function restoreTrash(
     TRASH_STORAGE_KEY,
     trash.filter((item) => item.trashId !== trashId)
   )
-  return { skillId: entry.skillId, restoredPath: entry.originalPath }
+  const scan = scanSkills(config)
+  const restored = scan.skills.find(
+    (item) => samePath(item.dirPath, entry.originalPath) || item.id === entry.skillId
+  )
+  let version: StoredVersion | null = null
+  if (restored) {
+    version = await appendVersion(store, restored.id, {
+      files: restored.files,
+      contents: restored.contents,
+      origin: 'restore',
+      note: note.trim() || '从回收站恢复',
+      at: now
+    })
+  }
+  return { skillId: entry.skillId, restoredPath: entry.originalPath, version }
 }
 
 export type ShareSkillInput = {
   sourceId: string
   targetBotId: string
   mode: ShareMode
+  note?: string
 }
 
 export async function shareSkill(
@@ -685,7 +821,7 @@ export async function shareSkill(
     files: source.files,
     contents: source.contents,
     origin: 'import',
-    note: `从 ${source.name}（${skillSourceLabel(source)}）${modeLabel}而来`,
+    note: (input.note ?? '').trim() || `从 ${source.name}（${skillSourceLabel(source)}）${modeLabel}而来`,
     at: now
   })
   return { targetSkillId, targetPath: dest, provenance, version }
@@ -708,8 +844,7 @@ export async function rollbackSkill(
   now: number
 ): Promise<CommitRollbackResult & { filePath: string }> {
   const skill = resolveSkill(config, input.id)
-  const root = rootForSkill(config, skill)
-  assertInside(root, skill.dirPath, '技能目录')
+  assertInsideSkillRoots(config, skill.dirPath, '技能目录')
   const current = snapshotOf(skill)
   const result = await commitRollback({
     store,

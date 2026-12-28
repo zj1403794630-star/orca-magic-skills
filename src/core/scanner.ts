@@ -1,7 +1,15 @@
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import type { BlobData, BotInfo, RootConfig, SkillResource, SkillSource, TreeFile } from '../types'
+import type {
+  BlobData,
+  BotInfo,
+  DisabledLocation,
+  RootConfig,
+  SkillResource,
+  SkillSource,
+  TreeFile
+} from '../types'
 import { encodeBlob } from './blobCodec'
 import { parseSkillFile } from './frontmatter'
 import { byteLength, sha256Bytes, sha256Text } from './text'
@@ -26,6 +34,8 @@ export type ScannedSkill = {
   symlinkTarget?: string
   fileIsSymlink: boolean
   enabled: boolean
+  /** Set when disabled: moved to the sibling skills-disabled directory, or legacy SKILL.md.disabled. */
+  disabledLocation?: DisabledLocation
   content: string
   hash: string
   size: number
@@ -88,6 +98,12 @@ export function parseSkillId(
 export function samePath(a: string, b: string): boolean {
   if (a === b) return true
   return process.platform === 'win32' && a.toLowerCase() === b.toLowerCase()
+}
+
+/** Disabled skills live in a sibling directory: `<skillsRoot>-disabled` (e.g. skills-disabled). */
+export function disabledRootFor(root: string): string {
+  const resolved = path.resolve(root)
+  return path.join(path.dirname(resolved), `${path.basename(resolved)}-disabled`)
 }
 
 function lstatSafe(target: string): fs.Stats | null {
@@ -218,6 +234,8 @@ type DirContext = {
   source: SkillSource
   botId?: string
   botName?: string
+  /** `disabled` for entries under `<skillsRoot>-disabled`. */
+  location: 'active' | 'disabled'
 }
 
 function readSkillDir(ctx: DirContext, warnings: string[]): ScannedSkill | null {
@@ -263,12 +281,24 @@ function readSkillDir(ctx: DirContext, warnings: string[]): ScannedSkill | null 
   const disabledPath = path.join(dirPath, DISABLED_SKILL_FILE)
   let filePath: string
   let enabled: boolean
-  if (lstatSafe(activePath)) {
+  let disabledLocation: DisabledLocation | undefined
+  if (ctx.location === 'disabled') {
+    // Everything under the sibling skills-disabled directory is disabled.
+    if (lstatSafe(activePath)) filePath = activePath
+    else if (lstatSafe(disabledPath)) filePath = disabledPath
+    else {
+      warnings.push(`跳过 ${dirPath}：目录下没有 ${SKILL_FILE}`)
+      return null
+    }
+    enabled = false
+    disabledLocation = 'disabled-dir'
+  } else if (lstatSafe(activePath)) {
     filePath = activePath
     enabled = true
   } else if (lstatSafe(disabledPath)) {
     filePath = disabledPath
     enabled = false
+    disabledLocation = 'legacy-file'
   } else {
     warnings.push(`跳过 ${dirPath}：目录下没有 ${SKILL_FILE}`)
     return null
@@ -316,6 +346,7 @@ function readSkillDir(ctx: DirContext, warnings: string[]): ScannedSkill | null 
     symlinkTarget,
     fileIsSymlink: lstatSafe(filePath)?.isSymbolicLink() ?? false,
     enabled,
+    disabledLocation,
     content,
     hash,
     size: byteLength(content),
@@ -333,6 +364,7 @@ function scanDirRoot(
   source: SkillSource,
   botId: string | undefined,
   botName: string | undefined,
+  location: 'active' | 'disabled',
   warnings: string[]
 ): ScannedSkill[] {
   const skills: ScannedSkill[] = []
@@ -349,7 +381,7 @@ function scanDirRoot(
     const entryStat = lstatSafe(dirPath)
     if (!entryStat) continue
     if (!entryStat.isSymbolicLink() && !entryStat.isDirectory()) continue
-    const skill = readSkillDir({ dirName, dirPath, source, botId, botName }, warnings)
+    const skill = readSkillDir({ dirName, dirPath, source, botId, botName, location }, warnings)
     if (skill) skills.push(skill)
   }
   return skills
@@ -359,10 +391,34 @@ export function scanSkills(config: RootConfig): ScanResult {
   const warnings: string[] = []
   const bots = listBots(config)
   const skills: ScannedSkill[] = []
-  skills.push(...scanDirRoot(config.globalSkillsDir, 'global', undefined, undefined, warnings))
+  const seen = new Set<string>()
+
+  const addUnique = (found: ScannedSkill[]): void => {
+    for (const skill of found) {
+      if (seen.has(skill.id)) {
+        warnings.push(
+          `跳过重复技能 ${skill.id}（${skill.dirPath}）：已有同名技能${skill.disabledLocation === 'disabled-dir' ? '在生效目录中' : ''}。`
+        )
+        continue
+      }
+      seen.add(skill.id)
+      skills.push(skill)
+    }
+  }
+
+  addUnique(
+    scanDirRoot(config.globalSkillsDir, 'global', undefined, undefined, 'active', warnings)
+  )
+  addUnique(
+    scanDirRoot(disabledRootFor(config.globalSkillsDir), 'global', undefined, undefined, 'disabled', warnings)
+  )
   for (const bot of bots) {
-    if (!bot.hasSkillsDir) continue
-    skills.push(...scanDirRoot(bot.skillsDir, 'bot', bot.id, bot.name, warnings))
+    if (bot.hasSkillsDir) {
+      addUnique(scanDirRoot(bot.skillsDir, 'bot', bot.id, bot.name, 'active', warnings))
+    }
+    addUnique(
+      scanDirRoot(disabledRootFor(bot.skillsDir), 'bot', bot.id, bot.name, 'disabled', warnings)
+    )
   }
   skills.sort((a, b) => {
     if (a.source !== b.source) return a.source === 'global' ? -1 : 1

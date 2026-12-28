@@ -108,6 +108,12 @@ const special = resetFixture('special')
     path.join(special.globalSkillsDir, 'broken-skill'),
     process.platform === 'win32' ? 'junction' : 'dir'
   )
+  // A skill parked in the sibling skills-disabled directory.
+  writeSkill(`${special.globalSkillsDir}-disabled`, 'parked-skill', {
+    name: 'parked-skill',
+    description: '已移动到禁用目录的技能',
+    body: '# parked-skill\n'
+  })
 }
 
 // Scenario 3: an unpublished draft stored in plugin storage (active directory keeps the old text).
@@ -132,13 +138,18 @@ const draftedStorage: Record<string, unknown> = {}
   const activeTreeHash = computeTreeHash([
     { path: 'SKILL.md', hash: activeHash, size: byteLength(activeContent), encoding: 'utf8' }
   ])
-  draftedStorage['sp.draft.global%2Fdraft-demo'] = {
-    content: draftContent,
-    note: '草稿示例：补充说明',
-    baseHash: activeHash,
-    baseTreeHash: activeTreeHash,
-    updatedAt: 1_700_000_500_000
-  }
+  draftedStorage['sp.proposals'] = [
+    {
+      id: 'p-check-edit',
+      createdAt: 1_700_000_500_000,
+      note: '草稿示例：补充说明',
+      kind: 'edit',
+      skillId: 'global/draft-demo',
+      baseHash: activeHash,
+      baseTreeHash: activeTreeHash,
+      content: draftContent
+    }
+  ]
 }
 
 function rootsStorage(

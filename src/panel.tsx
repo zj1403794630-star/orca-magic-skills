@@ -1,6 +1,7 @@
 // No build step: Orca strips the types and compiles the JSX when the panel loads.
-// All data comes from src/worker.ts through `plugin.request`; every mutation goes through a
-// two-step confirmation (src/panel.tsx is read-only until the person confirms).
+// All data comes from src/worker.ts through `plugin.request`. Every write operation first
+// becomes a pending proposal (stored in plugin storage) and only touches the active skill
+// directory after the person confirms publishing it.
 import {
   atom,
   Badge,
@@ -42,11 +43,11 @@ import {
 import { relationSourceNotes } from './core/relationNotes'
 import { analyzeSkillContent } from './core/risk'
 import type {
+  CreateProposalInput,
   DiffResponse,
-  DiffResult,
-  DraftInfo,
   FileChange,
-  Provenance,
+  ProposalKind,
+  ProposalSummary,
   RefreshResult,
   Relation,
   RelationType,
@@ -73,6 +74,7 @@ const busyAtom = atom<string | null>(null)
 const errorAtom = atom<string | null>(null)
 const noticeAtom = atom<string | null>(null)
 const confirmAtom = atom<ConfirmAction | null>(null)
+const publishNoteAtom = atom('')
 
 const selectedSkillIdAtom = atom<string | null>(null)
 const detailAtom = atom<SkillDetail | null>(null)
@@ -85,7 +87,6 @@ const createOpenAtom = atom('sp.createOpen', false)
 function emptyCreateForm(): CreateForm {
   return { scope: 'global', botId: '', dirName: '', name: '', description: '', content: '' }
 }
-
 const createFormAtom = atom<CreateForm>('sp.createForm', emptyCreateForm())
 
 const historySkillIdAtom = atom<string | null>(null)
@@ -110,7 +111,13 @@ const graphExpandedAtom = atom<{ root: string; keys: string[] }>('sp.graphExpand
   keys: []
 })
 
-type EditDraft = { skillId: string; baseHash: string; baseTreeHash: string; content: string; note: string }
+type EditDraft = {
+  skillId: string
+  baseHash: string
+  baseTreeHash: string
+  content: string
+  note: string
+}
 
 type CreateForm = {
   scope: SkillSource
@@ -122,57 +129,21 @@ type CreateForm = {
 }
 
 type ConfirmAction =
-  | {
-      kind: 'saveDraft'
-      skillId: string
-      baseHash: string
-      baseTreeHash: string
-      content: string
-      note: string
-      label: string
-    }
-  | {
-      kind: 'publish'
-      skillId: string
-      skillName: string
-      note: string
-      issues: RiskIssue[]
-      diff: DiffResult | null
-      label: string
-    }
-  | { kind: 'discardDraft'; skillId: string; skillName: string; label: string }
-  | { kind: 'toggle'; skillId: string; enabled: boolean; label: string }
-  | { kind: 'delete'; skillId: string; label: string }
-  | {
-      kind: 'rollback'
-      skillId: string
-      versionId: string
-      versionLabel: string
-      note: string
-      label: string
-    }
-  | { kind: 'record'; skillId: string; note: string; label: string }
+  | { kind: 'publishProposal'; proposalId: string; label: string }
+  | { kind: 'discardProposal'; proposalId: string; label: string }
   | { kind: 'annotate'; skillId: string; versionId: string; note: string; label: string }
-  | {
-      kind: 'create'
-      label: string
-      input: {
-        scope: SkillSource
-        botId?: string
-        dirName: string
-        name?: string
-        description?: string
-        content?: string
-      }
-    }
-  | {
-      kind: 'share'
-      sourceId: string
-      targetBotId: string
-      mode: ShareMode
-      label: string
-    }
-  | { kind: 'restore'; trashId: string; label: string }
+  | { kind: 'record'; skillId: string; note: string; label: string }
+
+const PROPOSAL_CREATE_LABEL: Record<ProposalKind, string> = {
+  edit: '生成编辑草稿提案',
+  create: '生成新建提案',
+  share: '生成共享提案',
+  disable: '生成停用提案',
+  enable: '生成启用提案',
+  delete: '生成删除提案',
+  rollback: '生成回退提案',
+  restore: '生成恢复提案'
+}
 
 // ---------------------------------------------------------------------------
 // Display helpers
@@ -195,6 +166,17 @@ const RELATION_META: Record<
   'shared-name': { label: '同名共享', tone: 'warning', symbol: '名', icon: 'link' }
 }
 
+const KIND_META: Record<ProposalKind, { label: string; tone: Tone; icon: IconName }> = {
+  edit: { label: '编辑草稿', tone: 'accent', icon: 'edit' },
+  create: { label: '新建技能', tone: 'success', icon: 'add' },
+  share: { label: '共享技能', tone: 'accent', icon: 'link' },
+  disable: { label: '停用', tone: 'warning', icon: 'pause' },
+  enable: { label: '启用', tone: 'success', icon: 'play' },
+  delete: { label: '删除', tone: 'danger', icon: 'delete' },
+  rollback: { label: '回退', tone: 'warning', icon: 'refresh' },
+  restore: { label: '恢复', tone: 'accent', icon: 'upload' }
+}
+
 const ORIGIN_LABELS: Record<VersionOrigin, string> = {
   baseline: '基线快照',
   edit: '编辑保存',
@@ -204,27 +186,40 @@ const ORIGIN_LABELS: Record<VersionOrigin, string> = {
   create: '新建',
   import: '共享导入',
   manual: '手动记录',
-  publish: '发布生效'
+  publish: '发布生效',
+  disable: '停用',
+  enable: '启用',
+  delete: '删除',
+  restore: '恢复'
 }
 
 function originTone(origin: VersionOrigin): Tone {
-  if (origin === 'rollback') return 'warning'
-  if (origin === 'external') return 'warning'
-  if (origin === 'edit' || origin === 'create' || origin === 'publish') return 'accent'
+  if (origin === 'rollback' || origin === 'external' || origin === 'disable') return 'warning'
+  if (origin === 'delete') return 'danger'
+  if (
+    origin === 'edit' ||
+    origin === 'create' ||
+    origin === 'publish' ||
+    origin === 'enable' ||
+    origin === 'restore'
+  ) {
+    return 'accent'
+  }
   if (origin === 'import') return 'success'
   return 'neutral'
 }
 
-function sourceLabel(skill: {
-  source: SkillSource
-  botName?: string
-  botId?: string
-}): string {
+function sourceLabel(skill: { source: SkillSource; botName?: string; botId?: string }): string {
   if (skill.source === 'global') return '全局'
   return `bot：${skill.botName ?? skill.botId ?? ''}`
 }
 
-function nodeShortName(skill: { name: string; source: SkillSource; botName?: string; botId?: string }): string {
+function nodeShortName(skill: {
+  name: string
+  source: SkillSource
+  botName?: string
+  botId?: string
+}): string {
   if (skill.source === 'global') return skill.name
   return `${skill.name}@${skill.botName ?? skill.botId ?? 'bot'}`
 }
@@ -267,1730 +262,16 @@ function relationTone(type: RelationType): Tone {
   return RELATION_META[type].tone
 }
 
-// ---------------------------------------------------------------------------
-// Worker calls
-// ---------------------------------------------------------------------------
-
-async function refreshAll(options?: { silent?: boolean }): Promise<RefreshResult | null> {
-  if (!options?.silent) set(refreshingAtom, true)
-  const previous = read(stateAtom)
-  try {
-    const result = await plugin.request('skills.refresh')
-    set(stateAtom, result)
-    set(errorAtom, null)
-    set(initialLoadingAtom, false)
-
-    const selected = read(selectedSkillIdAtom)
-    if (selected) {
-      if (result.skills.some((skill) => skill.id === selected)) void loadDetail(selected, true)
-      else {
-        set(selectedSkillIdAtom, null)
-        set(detailAtom, null)
-        set(editDraftAtom, null)
-      }
-    } else if (previous === null && result.skills.length > 0) {
-      const first = result.skills[0]
-      set(selectedSkillIdAtom, first.id)
-      void loadDetail(first.id)
-    }
-
-    const historyId = read(historySkillIdAtom)
-    if (historyId && !result.skills.some((skill) => skill.id === historyId)) {
-      set(historySkillIdAtom, null)
-      set(historyDetailAtom, null)
-      set(historyDiffAtom, null)
-    }
-    const shareSrc = read(shareSourceAtom)
-    if (shareSrc && !result.skills.some((skill) => skill.id === shareSrc)) {
-      set(shareSourceAtom, '')
-    }
-    const graphId = read(graphNodeAtom)
-    if (graphId && !result.skills.some((skill) => skill.id === graphId)) {
-      set(graphNodeAtom, null)
-      set(graphPairAtom, null)
-    }
-
-    if (result.baselineCreated > 0) {
-      set(noticeAtom, `已为 ${result.baselineCreated} 个技能建立基线快照（首次扫描自动创建）。`)
-    } else if (result.externalRecorded > 0) {
-      set(noticeAtom, `检测到 ${result.externalRecorded} 个技能有外部改动，已自动记录为新版本。`)
-    }
-    return result
-  } catch (error) {
-    set(errorAtom, `刷新失败：${describeError(error)}`)
-    set(initialLoadingAtom, false)
-    return null
-  } finally {
-    set(refreshingAtom, false)
-  }
+function proposalTargetId(proposal: ProposalSummary): string | null {
+  if (proposal.kind === 'share') return proposal.sourceId
+  if (proposal.kind === 'create') return null
+  return proposal.skillId
 }
 
-async function loadDetail(id: string, silent = false): Promise<void> {
-  if (!silent) set(detailLoadingAtom, true)
-  try {
-    const detail = await plugin.request('skills.detail', { id })
-    if (read(selectedSkillIdAtom) === id) set(detailAtom, detail)
-  } catch (error) {
-    set(errorAtom, `读取技能详情失败：${describeError(error)}`)
-  } finally {
-    set(detailLoadingAtom, false)
-  }
-}
-
-async function loadHistoryDetail(id: string, resetSelection: boolean): Promise<void> {
-  set(historyLoadingAtom, true)
-  try {
-    const detail = await plugin.request('skills.detail', { id })
-    if (read(historySkillIdAtom) !== id) return
-    set(historyDetailAtom, detail)
-    if (resetSelection) {
-      const versions = detail.versions
-      if (versions.length >= 2) {
-        set(historyDiffBaseAtom, versions[versions.length - 2].id)
-        set(historyDiffTargetAtom, versions[versions.length - 1].id)
-      } else if (versions.length === 1) {
-        set(historyDiffBaseAtom, versions[0].id)
-        set(historyDiffTargetAtom, 'current')
-      } else {
-        set(historyDiffBaseAtom, '')
-        set(historyDiffTargetAtom, '')
-      }
-      set(historyDiffAtom, null)
-      set(historyNoteVersionAtom, null)
-      set(pendingNoteAtom, '')
-    }
-  } catch (error) {
-    set(errorAtom, `读取版本历史失败：${describeError(error)}`)
-  } finally {
-    set(historyLoadingAtom, false)
-  }
-}
-
-async function runWrite(
-  label: string,
-  action: () => Promise<string | null | undefined>
-): Promise<void> {
-  set(busyAtom, label)
-  set(errorAtom, null)
-  try {
-    const message = await action()
-    if (message) set(noticeAtom, message)
-    await refreshAll({ silent: true })
-    const selected = read(selectedSkillIdAtom)
-    if (selected) await loadDetail(selected, true)
-    const historyId = read(historySkillIdAtom)
-    if (historyId) await loadHistoryDetail(historyId, false)
-  } catch (error) {
-    set(errorAtom, `${label}失败：${describeError(error)}`)
-  } finally {
-    set(busyAtom, null)
-    set(confirmAtom, null)
-  }
-}
-
-function selectSkill(id: string): void {
-  set(selectedSkillIdAtom, id)
-  set(editDraftAtom, null)
-  set(detailAtom, null)
-  set(noticeAtom, null)
-  set(confirmAtom, null)
-  void loadDetail(id)
-}
-
-function startEdit(skill: SkillSummary): void {
-  const detail = read(detailAtom)
-  const current = detail && detail.summary.id === skill.id ? detail : null
-  set(editDraftAtom, {
-    skillId: skill.id,
-    baseHash: current?.summary.hash ?? skill.hash,
-    baseTreeHash: current?.summary.treeHash ?? skill.treeHash,
-    content: current?.draft?.content ?? current?.content ?? '',
-    note: current?.draft?.note ?? ''
-  })
-  set(confirmAtom, null)
-}
-
-function requestPublishDraft(skill: SkillSummary, detail: SkillDetail): void {
-  const draft = detail.draft
-  if (!draft) {
-    set(errorAtom, '当前没有待发布的草稿。')
-    return
-  }
-  const errors = draft.issues.filter((issue) => issue.level === 'error')
-  if (errors.length > 0) {
-    set(errorAtom, `草稿未通过风险检查，不能发布：${errors.map((issue) => issue.message).join('；')}`)
-    return
-  }
-  if (!draft.baseMatchesActive) {
-    set(errorAtom, '生效目录内容在草稿保存后已变化，草稿基准已过期；请先继续编辑并保存草稿（以当前生效内容为基准），或丢弃草稿。')
-    return
-  }
-  set(errorAtom, null)
-  set(confirmAtom, {
-    kind: 'publish',
-    skillId: skill.id,
-    skillName: skill.name,
-    note: draft.note,
-    issues: draft.issues,
-    diff: draft.diff,
-    label: `发布「${skill.name}」的草稿到生效目录`
-  })
-}
-
-function requestDiscardDraft(skill: SkillSummary): void {
-  set(confirmAtom, {
-    kind: 'discardDraft',
-    skillId: skill.id,
-    skillName: skill.name,
-    label: `丢弃「${skill.name}」的草稿`
-  })
-}
-
-function requestToggle(skill: SkillSummary): void {
-  set(confirmAtom, {
-    kind: 'toggle',
-    skillId: skill.id,
-    enabled: !skill.enabled,
-    label: skill.enabled ? `停用「${skill.name}」` : `启用「${skill.name}」`
-  })
-}
-
-function requestDelete(skill: SkillSummary): void {
-  set(confirmAtom, { kind: 'delete', skillId: skill.id, label: `删除「${skill.name}」` })
-}
-
-function prepareShare(skillId: string): void {
-  set(shareSourceAtom, skillId)
-  set(confirmAtom, null)
-  set(tabAtom, 'sharing')
-}
-
-function openHistory(skillId: string): void {
-  set(confirmAtom, null)
-  set(tabAtom, 'history')
-  set(historySkillIdAtom, skillId)
-  void loadHistoryDetail(skillId, true)
-}
-
-function selectGraphNode(id: string): void {
-  set(graphNodeAtom, id)
-  set(graphPairAtom, null)
-}
-
-async function runDiff(skillId: string): Promise<void> {
-  const from = read(historyDiffBaseAtom)
-  const to = read(historyDiffTargetAtom)
-  if (!from || !to) {
-    set(errorAtom, '请选择基准版本与对比版本。')
-    return
-  }
-  set(busyAtom, '计算版本差异')
-  set(errorAtom, null)
-  try {
-    const response = await plugin.request('history.diff', { id: skillId, from, to })
-    set(historyDiffAtom, { skillId, response })
-  } catch (error) {
-    set(errorAtom, `对比失败：${describeError(error)}`)
-  } finally {
-    set(busyAtom, null)
-  }
-}
-
-async function runPendingCheck(skillId: string): Promise<void> {
-  await loadHistoryDetail(skillId, false)
-  const detail = read(historyDetailAtom)
-  if (!detail) return
-  if (detail.pendingChange) {
-    set(
-      noticeAtom,
-      detail.pendingFileChanges.length > 0
-        ? `检测到未记录的文件变化（${detail.pendingFileChanges.length} 个文件），请查看下方差异。`
-        : '检测到未记录的修改，请查看下方差异。'
-    )
-  } else if (detail.pendingResourcesChanged) set(noticeAtom, '仅资源文件与最新快照不一致。')
-  else set(noticeAtom, '磁盘当前内容与最新快照一致。')
-}
-
-// ---------------------------------------------------------------------------
-// Confirmation text and execution
-// ---------------------------------------------------------------------------
-
-function describeConfirm(action: ConfirmAction): string {
-  const state = read(stateAtom)
-  const skillName = (id: string) => state?.skills.find((skill) => skill.id === id)?.name ?? id
-  switch (action.kind) {
-    case 'saveDraft':
-      return `将把编辑内容保存为「${skillName(action.skillId)}」的草稿：只写入插件存储，不修改生效目录，运行中的旧会话与新会话都不会读到它。之后还需要「发布草稿」才会写入生效目录（仅对新会话生效）。草稿以当前整棵技能目录为基准（目录树哈希 ${action.baseTreeHash.slice(0, 8)}）；变更说明：${action.note.trim() || '（无）'}。保存前会再次校验生效目录（SKILL.md 与资源文件）是否被外部修改。`
-    case 'publish':
-      return `将把草稿发布到「${action.skillName}」的生效目录（写入 SKILL.md，整目录快照包含 SKILL.md 与全部资源文件）。发布前会自动快照当前生效版本（若尚未快照），发布本身记录为新版本。发布只对新会话生效：运行中的旧会话不受影响，之后新启动的会话才会加载新版本；请确认下方风险检查与差异预览。`
-    case 'discardDraft':
-      return `将丢弃「${action.skillName}」已保存的草稿（只删除插件存储里的草稿，不影响生效目录与版本历史）。`
-    case 'toggle':
-      return action.enabled
-        ? `将把「${skillName(action.skillId)}」的 SKILL.md.disabled 改回 SKILL.md，重新启用该技能（仅对新会话生效，运行中的旧会话不受影响）。`
-        : `将把「${skillName(action.skillId)}」的 SKILL.md 重命名为 SKILL.md.disabled 以停用（可随时启用恢复，内容不会丢失；仅对新会话生效，运行中的旧会话不受影响）。`
-    case 'delete':
-      return `将把「${skillName(action.skillId)}」的整个目录移动到所在技能根目录的 .trash 回收站（不会硬删除），并自动保留当前版本快照。之后可在回收站中恢复；删除只对新会话生效。`
-    case 'rollback':
-      return `将把「${skillName(action.skillId)}」的整个技能目录回退到 ${action.versionLabel} 快照（SKILL.md 与全部资源文件：该版本中修改/新增的文件恢复，该版本不存在的文件会被删除）。回退前会自动快照当前目录（若尚未记录），回退本身也会记录为新版本。回退会立即写入生效目录，仅对新会话生效（运行中的旧会话不受影响）；已有草稿会保留但其基准可能变为过期。`
-    case 'record':
-      return `将把「${skillName(action.skillId)}」当前磁盘上的 SKILL.md 记录为新版本${action.note.trim() ? `，说明：${action.note.trim()}` : ''}（只更新版本快照，不修改生效目录）。`
-    case 'annotate': {
-      const detail = read(historyDetailAtom)
-      const index = detail?.versions.findIndex((version) => version.id === action.versionId) ?? -1
-      const label = index >= 0 ? `v${index + 1}` : action.versionId
-      return `将把 ${label} 的变更说明更新为：${action.note.trim() || '（空）'}。`
-    }
-    case 'create': {
-      const where =
-        action.input.scope === 'global'
-          ? '全局技能目录'
-          : `bot「${state?.bots.find((bot) => bot.id === action.input.botId)?.name ?? action.input.botId ?? ''}」的 skills 目录`
-      return `将在${where}创建目录「${action.input.dirName}」并写入初始 SKILL.md，同时记录初始版本快照（新建即生效，仅对新会话生效；运行中的旧会话不受影响）。目标已存在时会拒绝创建。`
-    }
-    case 'share': {
-      const target = state?.bots.find((bot) => bot.id === action.targetBotId)
-      const modeLabel = action.mode === 'symlink' ? '软链接' : '复制并记录来源'
-      return `将把「${skillName(action.sourceId)}」以${modeLabel}方式共享到 bot「${target?.name ?? action.targetBotId}」的 skills 目录（${action.mode === 'symlink' ? '创建目录链接，内容始终与源一致' : '复制文件并记录来源'}）。共享写入目标 bot 的生效目录，仅对之后新开的会话生效；运行中的旧会话不受影响。目标已存在同名技能时会拒绝，不会覆盖。`
-    }
-    case 'restore':
-      return `将把回收站中的「${action.label}」移回原位置。若原位置已被占用会拒绝恢复；恢复只对新会话生效。`
-  }
-}
-
-function confirmTone(action: ConfirmAction): Tone {
-  if (action.kind === 'delete') return 'danger'
-  if (action.kind === 'rollback' || action.kind === 'toggle') return 'warning'
-  return 'accent'
-}
-
-async function executeConfirm(): Promise<void> {
-  const action = read(confirmAtom)
-  if (!action) return
-  if (action.kind === 'saveDraft') {
-    await runWrite('保存草稿', async () => {
-      await plugin.request('skills.saveDraft', {
-        id: action.skillId,
-        baseHash: action.baseHash,
-        baseTreeHash: action.baseTreeHash,
-        content: action.content,
-        note: action.note
-      })
-      set(editDraftAtom, null)
-      return '草稿已保存（仅插件存储，未发布，不影响生效目录）。请在草稿卡片中检查风险与差异后再发布。'
-    })
-  } else if (action.kind === 'publish') {
-    await runWrite('发布草稿', async () => {
-      const result = await plugin.request('skills.publishDraft', {
-        id: action.skillId,
-        note: action.note
-      })
-      set(editDraftAtom, null)
-      set(historyDiffAtom, null)
-      return result.backupVersionId
-        ? `已发布到生效目录并记录为新版本（${result.versionId}）；发布前已自动快照当前生效版本（${result.backupVersionId}）。发布只对新会话生效，运行中的旧会话不受影响。`
-        : `已发布到生效目录并记录为新版本（${result.versionId}）；当前生效版本此前已快照。发布只对新会话生效，运行中的旧会话不受影响。`
-    })
-  } else if (action.kind === 'discardDraft') {
-    await runWrite('丢弃草稿', async () => {
-      await plugin.request('skills.discardDraft', { id: action.skillId })
-      set(editDraftAtom, null)
-      return `已丢弃「${action.skillName}」的草稿，生效目录未变化。`
-    })
-  } else if (action.kind === 'toggle') {
-    await runWrite(action.enabled ? '启用技能' : '停用技能', async () => {
-      await plugin.request('skills.setEnabled', { id: action.skillId, enabled: action.enabled })
-      return action.enabled ? '技能已启用（SKILL.md 已恢复）。' : '技能已停用（SKILL.md 已重命名为 SKILL.md.disabled，可随时启用）。'
-    })
-  } else if (action.kind === 'delete') {
-    await runWrite('移入回收站', async () => {
-      const result = await plugin.request('skills.delete', { id: action.skillId })
-      if (read(selectedSkillIdAtom) === action.skillId) {
-        set(selectedSkillIdAtom, null)
-        set(detailAtom, null)
-        set(editDraftAtom, null)
-      }
-      return `已移入回收站（${result.trashId}），可在「回收站」中恢复。`
-    })
-  } else if (action.kind === 'rollback') {
-    await runWrite('回退版本', async () => {
-      const result = await plugin.request('history.rollback', {
-        id: action.skillId,
-        versionId: action.versionId,
-        note: action.note
-      })
-      set(historyDiffAtom, null)
-      return result.backupVersionId
-        ? `已回退到 ${action.versionLabel}；回退前已自动保留当前版本（${result.backupVersionId}），回退记录为新版本（${result.versionId}）。回退只对新会话生效，运行中的旧会话不受影响。`
-        : `已回退到 ${action.versionLabel}，并记录为新版本（${result.versionId}）。回退只对新会话生效，运行中的旧会话不受影响。`
-    })
-  } else if (action.kind === 'record') {
-    await runWrite('记录当前内容', async () => {
-      const result = await plugin.request('history.recordCurrent', {
-        id: action.skillId,
-        note: action.note
-      })
-      set(pendingNoteAtom, '')
-      return `已将当前磁盘内容记录为新版本（${result.version.id}，${versionOriginText(result.version.origin)}）。`
-    })
-  } else if (action.kind === 'annotate') {
-    await runWrite('更新变更说明', async () => {
-      await plugin.request('history.annotate', {
-        id: action.skillId,
-        versionId: action.versionId,
-        note: action.note
-      })
-      set(historyNoteVersionAtom, null)
-      return '变更说明已更新。'
-    })
-  } else if (action.kind === 'create') {
-    await runWrite('新建技能', async () => {
-      const result = await plugin.request('skills.create', {
-        scope: action.input.scope,
-        botId: action.input.botId,
-        dirName: action.input.dirName,
-        name: action.input.name,
-        description: action.input.description,
-        content: action.input.content,
-        note: '新建技能'
-      })
-      set(createOpenAtom, false)
-      set(createFormAtom, emptyCreateForm())
-      set(selectedSkillIdAtom, result.id)
-      set(detailAtom, null)
-      await loadDetail(result.id, true)
-      return `已创建技能「${result.id}」并记录初始版本。`
-    })
-  } else if (action.kind === 'share') {
-    await runWrite('共享技能', async () => {
-      const result = await plugin.request('sharing.share', {
-        sourceId: action.sourceId,
-        targetBotId: action.targetBotId,
-        mode: action.mode
-      })
-      return `已共享为 ${result.targetSkillId}（${action.mode === 'symlink' ? '软链接' : '复制'}），目标路径：${result.targetPath}。`
-    })
-  } else if (action.kind === 'restore') {
-    await runWrite('从回收站恢复', async () => {
-      const result = await plugin.request('trash.restore', { trashId: action.trashId })
-      return `已恢复到原位置：${result.skillId}。`
-    })
-  }
-}
-
-function versionOriginText(origin: VersionOrigin): string {
-  return ORIGIN_LABELS[origin] ?? origin
-}
-
-// ---------------------------------------------------------------------------
-// Root panel
-// ---------------------------------------------------------------------------
-
-export function setup(ctx: PanelContext): void {
-  ctx.subscriptions.push(
-    plugin.on('skills.changed', () => {
-      void refreshAll({ silent: true })
-    })
-  )
-  void refreshAll()
-}
-
-export default function Panel() {
-  const state = read(stateAtom)
-  const loading = read(initialLoadingAtom)
-  const refreshing = read(refreshingAtom)
-  const busy = read(busyAtom)
-  const error = read(errorAtom)
-  const notice = read(noticeAtom)
-  const tab = read(tabAtom)
-  const confirm = read(confirmAtom)
-
-  return (
-    <Stack gap="md">
-      <Row justify="between" align="center">
-        <Heading level={2}>技能面板</Heading>
-        <Row gap="xs" align="center">
-          {state ? <Badge tone="neutral">{state.skills.length} 个技能</Badge> : null}
-          <IconButton
-            icon="refresh"
-            label="刷新扫描"
-            tooltip="重新扫描技能目录并检测外部改动"
-            variant="ghost"
-            size="sm"
-            disabled={busy !== null || refreshing}
-            onPress={() => void refreshAll()}
-          />
-        </Row>
-      </Row>
-
-      {state ? (
-        <Text muted size="xs">
-          扫描目录：全局 {state.roots.globalSkillsDir} · Bot {state.roots.botsDir}
-          {' · '}上次扫描 {formatTime(state.scannedAt)}
-        </Text>
-      ) : null}
-
-      {loading ? (
-        <Row gap="xs" align="center">
-          <Spinner label="正在扫描技能" />
-          <Text muted size="sm">正在扫描技能目录并建立基线快照…</Text>
-        </Row>
-      ) : null}
-
-      {busy !== null ? (
-        <Row gap="xs" align="center">
-          <Spinner label="处理中" />
-          <Text muted size="sm">正在执行：{busy}</Text>
-        </Row>
-      ) : null}
-
-      {error ? (
-        <Callout tone="danger" title="操作未完成" icon="error">
-          <Text size="sm">{error}</Text>
-        </Callout>
-      ) : null}
-
-      {notice ? (
-        <Callout tone="success" title="提示" icon="check">
-          <Text size="sm">{notice}</Text>
-        </Callout>
-      ) : null}
-
-      {confirm ? renderConfirm(confirm) : null}
-
-      {state ? (
-        <Tabs label="功能导航" value={tab} onChange={(value) => set(tabAtom, value)}>
-          <Tab value="skills" label="技能" icon="puzzle">
-            {tab === 'skills' ? renderSkillsTab(state) : null}
-          </Tab>
-          <Tab value="history" label="版本与变更" icon="layers">
-            {tab === 'history' ? renderHistoryTab(state) : null}
-          </Tab>
-          <Tab value="sharing" label="共享" icon="link">
-            {tab === 'sharing' ? renderSharingTab(state) : null}
-          </Tab>
-          <Tab value="graph" label="关系图" icon="branch">
-            {tab === 'graph' ? renderGraphTab(state) : null}
-          </Tab>
-        </Tabs>
-      ) : null}
-
-      {!state && !loading && !error ? (
-        <EmptyState
-          title="暂无技能数据"
-          description="点击右上角的刷新按钮重新扫描技能目录。"
-          icon="search"
-        />
-      ) : null}
-    </Stack>
-  )
-}
-
-function renderConfirm(action: ConfirmAction): OrcaNode {
-  const busy = read(busyAtom)
-  const blocked = action.kind === 'publish' && action.issues.some((issue) => issue.level === 'error')
-  const diff = action.kind === 'publish' ? action.diff : null
-  const diffAdds = diff ? diff.adds : 0
-  const diffDels = diff ? diff.dels : 0
-  return (
-    <Card title="确认操作" description={action.label}>
-      <Stack gap="sm">
-        <Text size="sm">{describeConfirm(action)}</Text>
-        {action.kind === 'publish' ? (
-          <Stack gap="xs">
-            <Text weight="semibold" size="sm">
-              发布前风险检查
-            </Text>
-            {action.issues.length === 0 ? (
-              <Text size="xs" tone="success">
-                风险检查通过：frontmatter、非空内容、破坏性命令检查均未发现问题。
-              </Text>
-            ) : (
-              action.issues.map((issue, index) => (
-                <Callout
-                  key={`publish-risk-${index}`}
-                  tone={issue.level === 'error' ? 'danger' : 'warning'}
-                  icon={issue.level === 'error' ? 'error' : 'warning'}
-                  title={issue.level === 'error' ? '阻止发布' : '提示'}
-                >
-                  <Text size="xs">{issue.message}</Text>
-                </Callout>
-              ))
-            )}
-            {action.note.trim() !== '' ? (
-              <Text size="xs">变更说明：{action.note}</Text>
-            ) : null}
-            {diff ? (
-              diff.identical ? (
-                <Text size="xs" muted>
-                  草稿与当前生效内容一致，无需发布。
-                </Text>
-              ) : (
-                <Stack gap="xs">
-                  <Row gap="xs" wrap align="center">
-                    <Text size="xs" muted>
-                      生效内容 → 草稿差异：
-                    </Text>
-                    <Badge tone="success">+{diffAdds}</Badge>
-                    <Badge tone="danger">-{diffDels}</Badge>
-                  </Row>
-                  <CodeView
-                    code={diff.unified}
-                    label="发布前差异预览（unified diff）"
-                    wrap
-                    maxHeight="md"
-                  />
-                </Stack>
-              )
-            ) : null}
-            <Callout tone="accent" icon="info">
-              <Text size="xs">
-                发布只对新会话生效：运行中的旧会话不受影响，之后新启动的会话才会重新扫描并加载新版本。
-              </Text>
-            </Callout>
-          </Stack>
-        ) : null}
-        {blocked ? (
-          <Callout tone="danger" icon="error">
-            <Text size="xs">风险检查存在阻断项，当前不能确认发布；请返回编辑草稿修复后再试。</Text>
-          </Callout>
-        ) : null}
-        <Text muted size="xs">
-          这是二次确认：只有点击「确认执行」后才会写入磁盘或修改插件记录；默认为只读展示。对生效目录的写入（发布 / 回退 / 启停 / 新建 / 共享等）只对之后新开的会话生效，运行中的旧会话不受影响。
-        </Text>
-        <Row gap="xs" wrap>
-          <Button
-            tone={confirmTone(action)}
-            icon="check"
-            disabled={busy !== null || blocked}
-            onPress={() => void executeConfirm()}
-          >
-            确认执行
-          </Button>
-          <Button
-            variant="ghost"
-            disabled={busy !== null}
-            onPress={() => set(confirmAtom, null)}
-          >
-            取消
-          </Button>
-        </Row>
-      </Stack>
-    </Card>
-  )
-}
-
-// ---------------------------------------------------------------------------
-// 技能 tab
-// ---------------------------------------------------------------------------
-
-function renderSkillsTab(state: RefreshResult): OrcaNode {
-  const selectedId = read(selectedSkillIdAtom)
-  const detail = read(detailAtom)
-  const filter = read(skillFilterAtom)
-  const query = read(skillSearchAtom).trim().toLowerCase()
-  const createOpen = read(createOpenAtom)
-
-  const options = [
-    { value: 'all', label: '全部来源' },
-    { value: 'global', label: '全局技能' },
-    ...state.bots.map((bot) => ({ value: `bot:${bot.id}`, label: `Bot：${bot.name}（${bot.id}）` }))
-  ]
-
-  const filtered = state.skills.filter((skill) => {
-    if (filter === 'global' && skill.source !== 'global') return false
-    if (filter.startsWith('bot:') && skill.botId !== filter.slice(4)) return false
-    if (query !== '') {
-      const haystack = `${skill.name} ${skill.dirName} ${skill.description} ${skill.botName ?? ''} ${skill.botId ?? ''}`.toLowerCase()
-      if (!haystack.includes(query)) return false
-    }
-    return true
-  })
-
-  return (
-    <Stack gap="md">
-      <Row gap="xs" align="end" wrap>
-        <Input
-          label="搜索技能"
-          labelHidden
-          placeholder="按名称、描述或 bot 搜索"
-          type="search"
-          value={read(skillSearchAtom)}
-          onChange={(value) => set(skillSearchAtom, value)}
-        />
-        <Select
-          label="来源筛选"
-          labelHidden
-          value={filter}
-          options={options}
-          onChange={(value) => set(skillFilterAtom, value)}
-        />
-      </Row>
-
-      <Row justify="between" align="center" gap="xs" wrap>
-        <Text muted size="xs">
-          显示 {filtered.length} / {state.skills.length} 个技能
-          {state.warnings.length > 0 ? ` · ${state.warnings.length} 条扫描提示` : ''}
-        </Text>
-        <Button
-          size="sm"
-          variant="outline"
-          icon={createOpen ? 'collapse' : 'add'}
-          onPress={() => {
-            set(createOpenAtom, !createOpen)
-            set(confirmAtom, null)
-          }}
-        >
-          {createOpen ? '收起新建' : '新建技能'}
-        </Button>
-      </Row>
-
-      {state.warnings.length > 0 ? (
-        <Collapsible
-          title={`扫描提示（${state.warnings.length}）`}
-          description="以下目录或软链接被跳过，未纳入技能列表"
-        >
-          <Stack gap="xs">
-            {state.warnings.map((warning, index) => (
-              <Text key={`warn-${index}`} size="xs" muted>
-                {warning}
-              </Text>
-            ))}
-          </Stack>
-        </Collapsible>
-      ) : null}
-
-      {createOpen ? renderCreateForm(state) : null}
-
-      {filtered.length === 0 ? (
-        <EmptyState
-          title="没有匹配的技能"
-          description={
-            state.skills.length === 0
-              ? '在全局技能目录或 bot 的 skills 目录创建技能后，点击刷新扫描。'
-              : '调整搜索关键词或来源筛选试试。'
-          }
-          icon="search"
-        />
-      ) : (
-        <List label="技能列表">
-          {filtered.map((skill) => (
-            <ListItem
-              key={`skill-${skill.id}`}
-              icon={skill.source === 'global' ? 'globe' : 'bot'}
-              title={`${skill.name}${skill.enabled ? '' : '（已禁用）'}`}
-              description={skillListDescription(skill)}
-              current={selectedId === skill.id}
-              onPress={() => selectSkill(skill.id)}
-            />
-          ))}
-        </List>
-      )}
-
-      {selectedId ? (
-        renderSkillDetail(state, detail)
-      ) : (
-        <Callout tone="neutral" icon="info" title="查看技能">
-          <Text size="sm">
-            点击上方技能可查看 SKILL.md 内容、资源文件与元信息。编辑、启用/停用、删除等写操作都需要二次确认。
-          </Text>
-        </Callout>
-      )}
-
-      {renderTrash(state)}
-    </Stack>
-  )
-}
-
-function skillListDescription(skill: SkillSummary): string {
-  const parts = [sourceLabel(skill)]
-  const description = truncate(skill.description, 70)
-  parts.push(description !== '' ? description : '（无描述）')
-  parts.push(`${skill.versionCount} 个版本`)
-  if (skill.isSymlink) parts.push('软链接')
-  if (skill.fileIsSymlink) parts.push('SKILL.md 软链接')
-  if (skill.provenance) parts.push(skill.provenance.mode === 'symlink' ? '软链接共享' : '复制共享')
-  if (skill.hasDraft) parts.push('有草稿待发布')
-  if (skill.changedSinceSnapshot) parts.push('有未快照改动')
-  return parts.join(' · ')
-}
-
-function renderCreateForm(state: RefreshResult): OrcaNode {
-  const form = read(createFormAtom)
-  const scopeValue = form.scope === 'global' ? 'global' : `bot:${form.botId}`
-  const scopeOptions = [
-    { value: 'global', label: '全局技能（~/.qoder-cn/skills）' },
-    ...state.bots.map((bot) => ({ value: `bot:${bot.id}`, label: `Bot：${bot.name}（${bot.id}）` }))
-  ]
-  return (
-    <Card
-      title="新建技能"
-      description="在选定位置创建目录与 SKILL.md；新建即写入生效目录并记录初始版本（仅对新会话生效，运行中的旧会话不受影响）。"
-    >
-      <Stack gap="sm">
-        <Select
-          label="创建位置"
-          value={scopeValue}
-          options={scopeOptions}
-          onChange={(value) =>
-            update(createFormAtom, (current) =>
-              value === 'global'
-                ? { ...current, scope: 'global' as const }
-                : { ...current, scope: 'bot' as const, botId: value.slice(4) }
-            )
-          }
-        />
-        <Input
-          label="目录名"
-          placeholder="例如 my-skill（字母、数字、点、下划线、连字符）"
-          value={form.dirName}
-          onChange={(value) => update(createFormAtom, (current) => ({ ...current, dirName: value }))}
-        />
-        <Input
-          label="技能名称"
-          placeholder="默认与目录名相同"
-          value={form.name}
-          onChange={(value) => update(createFormAtom, (current) => ({ ...current, name: value }))}
-        />
-        <Input
-          label="描述"
-          placeholder="一句话说明技能用途"
-          value={form.description}
-          onChange={(value) =>
-            update(createFormAtom, (current) => ({ ...current, description: value }))
-          }
-        />
-        <Textarea
-          label="初始内容（可选）"
-          rows={5}
-          placeholder="留空则自动生成带 frontmatter 的模板"
-          value={form.content}
-          onChange={(value) => update(createFormAtom, (current) => ({ ...current, content: value }))}
-        />
-        <Row gap="xs" wrap>
-          <Button
-            size="sm"
-            variant="outline"
-            icon="add"
-            onPress={() => {
-              const current = read(createFormAtom)
-              if (current.dirName.trim() === '') {
-                set(errorAtom, '请填写技能目录名。')
-                return
-              }
-              if (current.scope === 'bot' && current.botId === '') {
-                set(errorAtom, '请选择要创建技能的 bot。')
-                return
-              }
-              set(errorAtom, null)
-              set(confirmAtom, {
-                kind: 'create',
-                label: `新建技能「${current.name.trim() || current.dirName.trim()}」`,
-                input: {
-                  scope: current.scope,
-                  botId: current.scope === 'bot' ? current.botId : undefined,
-                  dirName: current.dirName.trim(),
-                  name: current.name.trim() || undefined,
-                  description: current.description.trim() || undefined,
-                  content: current.content.trim() !== '' ? current.content : undefined
-                }
-              })
-            }}
-          >
-            准备创建
-          </Button>
-          <Button size="sm" variant="ghost" onPress={() => set(createOpenAtom, false)}>
-            取消
-          </Button>
-        </Row>
-      </Stack>
-    </Card>
-  )
-}
-
-function renderSkillDetail(state: RefreshResult, detail: SkillDetail | null): OrcaNode {
-  const selectedId = read(selectedSkillIdAtom)
-  const loading = read(detailLoadingAtom)
-  const draft = read(editDraftAtom)
-  const contentMode = read(contentModeAtom)
-  const skill = state.skills.find((item) => item.id === selectedId)
-  if (!skill) return null
-  const editing = Boolean(draft && draft.skillId === skill.id)
-  const joinedDetail = detail && detail.summary.id === skill.id ? detail : null
-  const versions = joinedDetail?.versions ?? []
-  const activeIndex = versions.findIndex((version) => version.id === skill.activeVersionId)
-  const activeLabel = activeIndex >= 0 ? `v${activeIndex + 1}` : '未记录'
-  const draftInfo = joinedDetail?.draft ?? null
-
-  return (
-    <Card title={`技能详情：${skill.name}`} description={skill.description || '（无描述）'}>
-      <Stack gap="sm">
-        <Row gap="xs" wrap>
-          <Badge tone={skill.source === 'global' ? 'accent' : 'neutral'}>{sourceLabel(skill)}</Badge>
-          <Badge tone={skill.enabled ? 'success' : 'warning'}>
-            {skill.enabled ? '已启用' : '已禁用'}
-          </Badge>
-          {skill.isSymlink ? <Badge tone="accent">软链接</Badge> : null}
-          {skill.fileIsSymlink ? <Badge tone="accent">SKILL.md 为软链接</Badge> : null}
-          <Badge tone="neutral">{skill.versionCount} 个版本</Badge>
-          {draftInfo ? <Badge tone="warning">有草稿待生效</Badge> : null}
-          {skill.provenance ? (
-            <Badge tone="neutral">
-              {skill.provenance.mode === 'symlink' ? '软链接共享' : '复制共享'}
-            </Badge>
-          ) : null}
-        </Row>
-
-        <Box border radius="sm" padding="sm" background="muted">
-          <Stack gap="xs">
-            <Row gap="xs" wrap align="center">
-              <Badge tone="success">当前生效版本：{activeLabel}</Badge>
-              <Text size="xs" muted>
-                生效文件 {skill.enabled ? 'SKILL.md' : 'SKILL.md.disabled'} · SKILL.md 哈希{' '}
-                {skill.hash.slice(0, 10)} · 目录树哈希 {skill.treeHash.slice(0, 10)}
-              </Text>
-            </Row>
-            <Row gap="xs" wrap align="center">
-              <Badge
-                tone={
-                  draftInfo
-                    ? draftInfo.baseMatchesActive
-                      ? 'warning'
-                      : 'danger'
-                    : 'neutral'
-                }
-              >
-                {draftInfo
-                  ? draftInfo.baseMatchesActive
-                    ? '草稿：待生效'
-                    : '草稿：基准已过期'
-                  : '草稿：无'}
-              </Badge>
-              {draftInfo ? (
-                <Text size="xs" muted>
-                  更新于 {formatTime(draftInfo.updatedAt)} · 哈希 {draftInfo.hash.slice(0, 10)}
-                </Text>
-              ) : null}
-            </Row>
-            <Text size="xs" muted>
-              编辑只写入草稿（插件存储），不会改动生效目录；发布草稿后才写入生效目录，且只对新会话生效——运行中的旧会话不受影响。
-            </Text>
-          </Stack>
-        </Box>
-
-        {loading ? (
-          <Row gap="xs" align="center">
-            <Spinner label="读取技能详情" />
-            <Text muted size="xs">正在读取技能详情…</Text>
-          </Row>
-        ) : null}
-
-        <KeyValue
-          items={[
-            { label: '技能标识', value: skill.id, code: true },
-            { label: '目录', value: skill.dirPath, code: true },
-            ...(skill.realDirPath !== skill.dirPath
-              ? [{ label: '实际路径', value: skill.realDirPath, code: true }]
-              : []),
-            ...(skill.symlinkTarget
-              ? [{ label: '软链接目标', value: skill.symlinkTarget, code: true }]
-              : []),
-            { label: '生效内容哈希', value: skill.hash.slice(0, 16), code: true },
-            { label: 'SKILL.md 大小', value: `${skill.size} 字节` },
-            { label: '资源文件', value: `${skill.resourceCount} 个` },
-            ...(skill.provenance
-              ? [
-                  {
-                    label: '来源记录',
-                    value: `${skill.provenance.fromLabel} · ${
-                      skill.provenance.mode === 'symlink' ? '软链接' : '复制'
-                    } · ${formatTime(skill.provenance.at)}`
-                  }
-                ]
-              : [])
-          ]}
-        />
-
-        <Row gap="xs" align="center" wrap>
-          <Text muted size="xs">
-            生效文件最后修改：
-          </Text>
-          {skill.mtimeMs > 0 ? (
-            <RelativeTime at={skill.mtimeMs} format="long" muted />
-          ) : (
-            <Text muted size="xs">
-              未知
-            </Text>
-          )}
-        </Row>
-
-        <Row gap="xs" wrap>
-          <Button
-            size="sm"
-            icon="edit"
-            variant={editing ? 'solid' : 'outline'}
-            onPress={() => startEdit(skill)}
-          >
-            {editing ? '编辑中' : draftInfo ? '继续编辑草稿' : '编辑草稿'}
-          </Button>
-          <Button
-            size="sm"
-            icon={skill.enabled ? 'pause' : 'play'}
-            variant="outline"
-            tone={skill.enabled ? 'warning' : 'success'}
-            onPress={() => requestToggle(skill)}
-          >
-            {skill.enabled ? '停用' : '启用'}
-          </Button>
-          <Button size="sm" icon="link" variant="outline" onPress={() => prepareShare(skill.id)}>
-            共享给其他 bot
-          </Button>
-          <Button
-            size="sm"
-            icon="delete"
-            variant="outline"
-            tone="danger"
-            onPress={() => requestDelete(skill)}
-          >
-            删除
-          </Button>
-          <Button size="sm" icon="layers" variant="ghost" onPress={() => openHistory(skill.id)}>
-            版本历史
-          </Button>
-        </Row>
-
-        {editing && draft ? (
-          renderEditor(skill, joinedDetail, draft)
-        ) : (
-          <Stack gap="sm">
-            {joinedDetail && joinedDetail.draft
-              ? renderDraftCard(skill, joinedDetail, joinedDetail.draft)
-              : null}
-            {renderSkillContent(skill, joinedDetail, contentMode)}
-          </Stack>
-        )}
-      </Stack>
-    </Card>
-  )
-}
-
-function renderEditor(skill: SkillSummary, detail: SkillDetail | null, draft: EditDraft): OrcaNode {
-  const issues = analyzeSkillContent(draft.content, { dirName: skill.dirName })
-  const errors = issues.filter((issue) => issue.level === 'error')
-  const warnings = issues.filter((issue) => issue.level === 'warning')
-  const stale = detail !== null && detail.summary.treeHash !== draft.baseTreeHash
-  return (
-    <Stack gap="sm">
-      <Textarea
-        label="SKILL.md 内容（草稿编辑）"
-        rows={16}
-        value={draft.content}
-        onChange={(value) =>
-          update(editDraftAtom, (current) =>
-            current ? { ...current, content: value } : current
-          )
-        }
-      />
-      <Input
-        label="变更说明"
-        placeholder="这次改了什么？随草稿保存，发布时写入版本时间线"
-        value={draft.note}
-        onChange={(value) =>
-          update(editDraftAtom, (current) => (current ? { ...current, note: value } : current))
-        }
-      />
-      <Box border radius="sm" padding="sm">
-        <Stack gap="xs">
-          <Text weight="semibold" size="xs">
-            风险检查（实时）
-          </Text>
-          {errors.length === 0 && warnings.length === 0 ? (
-            <Text size="xs" tone="success">
-              风险检查通过：frontmatter、非空内容、破坏性命令检查均未发现问题。
-            </Text>
-          ) : null}
-          {errors.map((issue, index) => (
-            <Callout
-              key={`edit-risk-error-${index}`}
-              tone="danger"
-              icon="error"
-              title="阻止保存/发布"
-            >
-              <Text size="xs">{issue.message}</Text>
-            </Callout>
-          ))}
-          {warnings.map((issue, index) => (
-            <Callout
-              key={`edit-risk-warning-${index}`}
-              tone="warning"
-              icon="warning"
-              title="提示"
-            >
-              <Text size="xs">{issue.message}</Text>
-            </Callout>
-          ))}
-          {stale ? (
-            <Callout tone="warning" icon="warning" title="草稿基准已过期">
-              <Text size="xs">
-                生效目录在编辑期间已变化（SKILL.md 或资源文件被外部修改）；保存草稿会以当前整棵目录为基准并更新草稿。
-              </Text>
-            </Callout>
-          ) : null}
-        </Stack>
-      </Box>
-      <Row gap="xs" wrap>
-        <Button
-          size="sm"
-          icon="check"
-          tone="accent"
-          onPress={() => {
-            const current = read(editDraftAtom)
-            if (!current) return
-            if (current.content.trim() === '') {
-              set(errorAtom, 'SKILL.md 内容不能为空。')
-              return
-            }
-            const liveIssues = analyzeSkillContent(current.content, { dirName: skill.dirName })
-            const liveErrors = liveIssues.filter((issue) => issue.level === 'error')
-            if (liveErrors.length > 0) {
-              set(errorAtom, `草稿未通过风险检查：${liveErrors.map((issue) => issue.message).join('；')}`)
-              return
-            }
-            const currentDetail = read(detailAtom)
-            const baseContent = currentDetail?.content ?? ''
-            if (current.content === baseContent) {
-              set(errorAtom, '内容与当前生效内容相同，无需保存草稿。')
-              return
-            }
-            set(errorAtom, null)
-            set(confirmAtom, {
-              kind: 'saveDraft',
-              skillId: skill.id,
-              baseHash: current.baseHash,
-              baseTreeHash: current.baseTreeHash,
-              content: current.content,
-              note: current.note,
-              label: `保存「${skill.name}」的草稿`
-            })
-          }}
-        >
-          保存草稿
-        </Button>
-        <Button size="sm" variant="ghost" onPress={() => set(editDraftAtom, null)}>
-          取消编辑
-        </Button>
-      </Row>
-      <Text muted size="xs">
-        保存草稿不会改动生效目录，也不会影响运行中或新开的会话；需要点击草稿卡片上的「发布草稿」并在确认框检查差异与风险后，才会写入生效目录。
-      </Text>
-    </Stack>
-  )
-}
-
-function renderDraftCard(skill: SkillSummary, detail: SkillDetail, draft: DraftInfo): OrcaNode {
-  const errors = draft.issues.filter((issue) => issue.level === 'error')
-  const warnings = draft.issues.filter((issue) => issue.level === 'warning')
-  const canPublish = errors.length === 0 && draft.baseMatchesActive
-  return (
-    <Box border="warning" radius="sm" padding="sm">
-      <Stack gap="sm">
-        <Row justify="between" align="center" gap="xs" wrap>
-          <Row gap="xs" wrap align="center">
-            <Text weight="semibold" size="sm">
-              未发布草稿（待生效）
-            </Text>
-            {errors.length === 0 ? (
-              <Badge tone="success">风险检查通过</Badge>
-            ) : (
-              <Badge tone="danger">{errors.length} 项阻断</Badge>
-            )}
-            {warnings.length > 0 ? <Badge tone="warning">{warnings.length} 项提示</Badge> : null}
-            {draft.baseMatchesActive ? (
-              <Badge tone="warning">待发布</Badge>
-            ) : (
-              <Badge tone="danger">基准已过期</Badge>
-            )}
-          </Row>
-          <RelativeTime at={draft.updatedAt} format="long" muted />
-        </Row>
-        <Text size="xs" muted>
-          草稿仅保存在插件存储中（更新于 {formatTime(draft.updatedAt)}，哈希{' '}
-          {draft.hash.slice(0, 10)}）；生效目录未改动。
-        </Text>
-        {draft.note.trim() !== '' ? (
-          <Text size="sm">变更说明：{draft.note}</Text>
-        ) : (
-          <Text size="xs" muted>
-            （草稿未填写变更说明）
-          </Text>
-        )}
-        {!draft.baseMatchesActive ? (
-          <Callout tone="danger" icon="error" title="生效目录内容已变化，草稿基准过期">
-            <Text size="xs">
-              生效目录在草稿保存后被修改（SKILL.md 或资源文件发生了变化），当前不能发布（避免覆盖新内容）。请「继续编辑草稿」并重新保存（会以最新整棵目录为基准），或丢弃草稿。
-            </Text>
-          </Callout>
-        ) : null}
-        {errors.map((issue, index) => (
-          <Callout key={`draft-risk-error-${index}`} tone="danger" icon="error" title="阻止发布">
-            <Text size="xs">{issue.message}</Text>
-          </Callout>
-        ))}
-        {warnings.map((issue, index) => (
-          <Callout key={`draft-risk-warning-${index}`} tone="warning" icon="warning" title="提示">
-            <Text size="xs">{issue.message}</Text>
-          </Callout>
-        ))}
-        <Stack gap="xs">
-          <Row gap="xs" wrap align="center">
-            <Text weight="semibold" size="xs">
-              草稿与当前生效内容差异
-            </Text>
-            {draft.fileChanges.length === 0 ? (
-              <Badge tone="success">内容一致</Badge>
-            ) : (
-              <>
-                <Badge tone="warning">{draft.fileChanges.length} 个文件变化</Badge>
-                {!draft.diff.identical ? (
-                  <>
-                    <Badge tone="success">+{draft.diff.adds}</Badge>
-                    <Badge tone="danger">-{draft.diff.dels}</Badge>
-                  </>
-                ) : null}
-              </>
-            )}
-          </Row>
-          {draft.fileChanges.length === 0 ? (
-            <Text size="xs" muted>
-              草稿内容与生效内容相同，无需发布。
-            </Text>
-          ) : (
-            renderFileChangesList(draft.fileChanges)
-          )}
-        </Stack>
-        <Row gap="xs" wrap align="center">
-          <Button
-            size="sm"
-            icon="upload"
-            tone="accent"
-            variant="outline"
-            disabled={!canPublish}
-            onPress={() => requestPublishDraft(skill, detail)}
-          >
-            发布草稿
-          </Button>
-          <Button size="sm" icon="edit" variant="outline" onPress={() => startEdit(skill)}>
-            继续编辑草稿
-          </Button>
-          <Button
-            size="sm"
-            icon="delete"
-            variant="outline"
-            tone="danger"
-            onPress={() => requestDiscardDraft(skill)}
-          >
-            丢弃草稿
-          </Button>
-        </Row>
-        {!canPublish ? (
-          <Text size="xs" tone="danger">
-            {errors.length > 0
-              ? '存在阻断风险项，修复后才能发布。'
-              : '草稿基准已过期，请继续编辑并重新保存草稿后再发布。'}
-          </Text>
-        ) : null}
-        <Text size="xs" muted>
-          发布草稿需要再次确认（展示风险检查与差异预览）；发布前会自动快照当前生效版本，发布只对新会话生效，运行中的旧会话不受影响。
-        </Text>
-      </Stack>
-    </Box>
-  )
-}
-
-function renderSkillContent(
-  skill: SkillSummary,
-  detail: SkillDetail | null,
-  contentMode: string
-): OrcaNode {
-  if (!detail || detail.summary.id !== skill.id) {
-    return (
-      <Text muted size="xs">
-        正在加载 SKILL.md 内容…
-      </Text>
-    )
-  }
-  return (
-    <Stack gap="xs">
-      <Row justify="between" align="center" gap="xs">
-        <Text weight="semibold" size="sm">
-          当前生效的 SKILL.md 内容（新会话读取）
-        </Text>
-        <Row gap="xs">
-          <Button
-            size="xs"
-            variant={contentMode === 'rendered' ? 'solid' : 'ghost'}
-            onPress={() => set(contentModeAtom, 'rendered')}
-          >
-            渲染
-          </Button>
-          <Button
-            size="xs"
-            variant={contentMode === 'source' ? 'solid' : 'ghost'}
-            onPress={() => set(contentModeAtom, 'source')}
-          >
-            源码
-          </Button>
-        </Row>
-      </Row>
-
-      {!skill.enabled ? (
-        <Callout tone="warning" icon="warning">
-          <Text size="xs">
-            该技能已停用（文件名为 SKILL.md.disabled），启用后会恢复为 SKILL.md。
-          </Text>
-        </Callout>
-      ) : null}
-
-      {contentMode === 'rendered' ? (
-        <Markdown content={detail.content} />
-      ) : (
-        <CodeView
-          code={detail.content}
-          language="markdown"
-          label="SKILL.md（当前生效）"
-          lineNumbers
-          wrap
-          maxHeight="md"
-        />
-      )}
-
-      {detail.pendingChange || detail.pendingResourcesChanged ? (
-        <Callout tone="warning" icon="warning" title="生效目录与最新版本快照不一致">
-          <Stack gap="xs">
-            <Text size="xs">
-              {detail.pendingDiff
-                ? '生效目录的 SKILL.md 与最新快照不同（可能是外部改动）。可到「版本与变更」查看逐文件差异并记录为新版本。'
-                : 'SKILL.md 未变，但资源文件与最新快照不同（可能是外部改动）。可到「版本与变更」查看并记录为新版本。'}
-            </Text>
-            {detail.pendingFileChanges.length > 0
-              ? renderFileChangesList(detail.pendingFileChanges)
-              : null}
-          </Stack>
-        </Callout>
-      ) : null}
-
-      {detail.resources.length > 0 ? (
-        <Collapsible
-          title={`资源文件（${detail.resources.length}）`}
-          description="技能目录内的脚本、参考资料等（不含 SKILL.md）"
-        >
-          <Stack gap="xs">
-            {detail.resources.map((resource) => (
-              <Text key={`res-${resource.path}`} size="xs" muted>
-                {resource.path} · {resource.size} 字节 · {resource.hash.slice(0, 10)}
-              </Text>
-            ))}
-          </Stack>
-        </Collapsible>
-      ) : null}
-    </Stack>
-  )
-}
-
-function renderTrash(state: RefreshResult): OrcaNode {
-  if (state.trash.length === 0) return null
-  return (
-    <Collapsible
-      title={`回收站（${state.trash.length}）`}
-      description="删除的技能已移入各技能根目录下的 .trash，可恢复到原位置"
-    >
-      <Stack gap="sm">
-        {state.trash.map((entry: TrashEntry) => (
-          <Box key={`trash-${entry.trashId}`} border radius="sm" padding="sm">
-            <Stack gap="xs">
-              <Row justify="between" align="center" gap="xs" wrap>
-                <Text weight="semibold" size="sm">
-                  {entry.name}
-                </Text>
-                <RelativeTime at={entry.at} format="short" muted />
-              </Row>
-              <Text size="xs" muted>
-                原路径：{entry.originalPath}
-              </Text>
-              <Row>
-                <Button
-                  size="xs"
-                  icon="refresh"
-                  variant="outline"
-                  onPress={() =>
-                    set(confirmAtom, {
-                      kind: 'restore',
-                      trashId: entry.trashId,
-                      label: entry.name
-                    })
-                  }
-                >
-                  恢复
-                </Button>
-              </Row>
-            </Stack>
-          </Box>
-        ))}
-      </Stack>
-    </Collapsible>
-  )
-}
-
-// ---------------------------------------------------------------------------
-// 版本与变更 tab
-// ---------------------------------------------------------------------------
-
-function renderHistoryTab(state: RefreshResult): OrcaNode {
-  const historyId = read(historySkillIdAtom)
-  const detail = read(historyDetailAtom)
-  const loading = read(historyLoadingAtom)
-  const options = state.skills.map((skill) => ({
-    value: skill.id,
-    label: `${skill.name}（${sourceLabel(skill)}）`
-  }))
-
-  return (
-    <Stack gap="md">
-      <Select
-        label="选择技能"
-        placeholder="选择要查看版本历史的技能"
-        value={historyId ?? ''}
-        options={options}
-        onChange={(value) => {
-          set(historySkillIdAtom, value)
-          if (value === '') {
-            set(historyDetailAtom, null)
-            set(historyDiffAtom, null)
-            return
-          }
-          void loadHistoryDetail(value, true)
-        }}
-      />
-
-      {!historyId ? (
-        <EmptyState
-          title="选择技能查看版本历史"
-          description="每个技能在首次扫描时建立基线快照；之后发布的草稿、回退与外部改动都会记录为版本，可查看差异、写变更说明并一键回退。编辑草稿不会产生版本，只有发布（或回退/外部改动）才会写入生效目录并形成新版本。"
-          icon="layers"
-        />
-      ) : null}
-
-      {loading ? (
-        <Row gap="xs" align="center">
-          <Spinner label="读取版本历史" />
-          <Text muted size="xs">
-            正在读取版本历史…
-          </Text>
-        </Row>
-      ) : null}
-
-      {historyId && detail && detail.summary.id === historyId
-        ? renderHistoryDetail(state, detail)
-        : null}
-    </Stack>
-  )
-}
-
-function renderHistoryDetail(state: RefreshResult, detail: SkillDetail): OrcaNode {
-  const historyId = detail.summary.id
-  const versions = detail.versions
-  const latest = versions[versions.length - 1]
-  const latestLabel = `v${versions.length}`
-  const activeVersionId = detail.summary.activeVersionId ?? null
-  const activeIndex = versions.findIndex((version) => version.id === activeVersionId)
-  const activeLabel = activeIndex >= 0 ? `v${activeIndex + 1}` : '未记录'
-  const draftInfo = detail.draft
-  const diffState = read(historyDiffAtom)
-  const baseId = read(historyDiffBaseAtom)
-  const targetId = read(historyDiffTargetAtom)
-  const noteVersionId = read(historyNoteVersionAtom)
-  const noteDraft = read(historyNoteDraftAtom)
-
-  const versionOptions: { value: string; label: string }[] = versions.map((version, index) => ({
-    value: version.id,
-    label: `v${index + 1} · ${versionOriginText(version.origin)}${
-      version.note ? ` · ${truncate(version.note, 18)}` : ''
-    }`
-  }))
-  versionOptions.push({ value: 'current', label: '当前磁盘内容' })
-
-  const pending = detail.pendingDiff
-
-  return (
-    <Stack gap="md">
-      <Row gap="xs" wrap align="center">
-        <Badge tone="accent">{detail.summary.name}</Badge>
-        <Badge tone="neutral">{sourceLabel(detail.summary)}</Badge>
-        <Badge tone="neutral">{versions.length} 个版本</Badge>
-        <Badge tone="success">当前生效版本：{activeLabel}</Badge>
-        {draftInfo ? <Badge tone="warning">草稿待生效</Badge> : null}
-        {latest ? <Badge tone="neutral">最新哈希 {latest.hash.slice(0, 10)}</Badge> : null}
-        {detail.summary.enabled ? (
-          <Badge tone="success">已启用</Badge>
-        ) : (
-          <Badge tone="warning">已禁用</Badge>
-        )}
-      </Row>
-
-      {draftInfo ? (
-        <Callout tone="accent" icon="info" title="该技能有未发布草稿（待生效）">
-          <Stack gap="xs">
-            <Text size="xs">
-              {`草稿更新于 ${formatTime(draftInfo.updatedAt)}${
-                draftInfo.note.trim() ? `，说明：${draftInfo.note}` : ''
-              }。草稿尚未写入生效目录，不影响运行中的旧会话与新开会话；发布草稿后只对新会话生效。${
-                activeVersionId
-                  ? ''
-                  : ' 注意：当前生效文件内容尚未对应任何已记录版本，可先用下方「记录为新版本」建立快照。'
-              }`}
-            </Text>
-            <Row gap="xs" wrap>
-              <Button
-                size="xs"
-                icon="upload"
-                variant="outline"
-                onPress={() => {
-                  set(selectedSkillIdAtom, historyId)
-                  set(editDraftAtom, null)
-                  set(tabAtom, 'skills')
-                  void loadDetail(historyId)
-                }}
-              >
-                前往技能页处理草稿
-              </Button>
-            </Row>
-          </Stack>
-        </Callout>
-      ) : null}
-
-      <Box border radius="sm" padding="sm">
-        <Stack gap="xs">
-          <Text weight="semibold" size="sm">
-            与最新快照检测
-          </Text>
-          <Text muted size="xs">
-            对比磁盘当前技能目录（SKILL.md 与全部资源文件）与最新版本快照（{latestLabel}，SKILL.md 哈希 {latest?.hash.slice(0, 10) ?? '-'}，目录树哈希 {latest?.treeHash.slice(0, 10) ?? '-'}）；外部目录改动也会在此显示文件级差异，并可记录为新版本。
-          </Text>
-          <Row gap="xs" wrap>
-            <Button
-              size="xs"
-              icon="search"
-              variant="outline"
-              onPress={() => void runPendingCheck(historyId)}
-            >
-              重新检测与最新快照的差异
-            </Button>
-          </Row>
-          {detail.pendingChange || detail.pendingResourcesChanged ? (
-            <Callout tone="warning" icon="warning" title="检测到未记录的修改">
-              <Stack gap="xs">
-                <Text size="xs">
-                  {detail.pendingDiff
-                    ? `磁盘当前 SKILL.md 内容与最新快照不同${pending ? `（+${pending.adds} / -${pending.dels} 行）` : ''}，共 ${detail.pendingFileChanges.length} 个文件有差异。`
-                    : `SKILL.md 未变，但资源文件与最新快照不同（${detail.pendingFileChanges.length} 个文件变化）。`}
-                </Text>
-                {detail.pendingFileChanges.length > 0
-                  ? renderFileChangesList(detail.pendingFileChanges)
-                  : null}
-                {pending && !pending.identical ? (
-                  <Collapsible title="SKILL.md 行级差异" defaultOpen>
-                    <CodeView
-                      code={pending.unified}
-                      label="当前磁盘内容 vs 最新快照（unified diff）"
-                      wrap
-                      maxHeight="md"
-                    />
-                  </Collapsible>
-                ) : null}
-                <Input
-                  label="记录说明（可选）"
-                  placeholder="例如：记录外部 agent 的修改"
-                  value={read(pendingNoteAtom)}
-                  onChange={(value) => set(pendingNoteAtom, value)}
-                />
-                <Row gap="xs" wrap>
-                  <Button
-                    size="xs"
-                    icon="check"
-                    tone="accent"
-                    onPress={() =>
-                      set(confirmAtom, {
-                        kind: 'record',
-                        skillId: historyId,
-                        note: read(pendingNoteAtom),
-                        label: `记录「${detail.summary.name}」当前内容为新版本`
-                      })
-                    }
-                  >
-                    记录为新版本
-                  </Button>
-                </Row>
-              </Stack>
-            </Callout>
-          ) : (
-            <Text size="xs" tone="success">
-              磁盘当前内容与最新快照一致。
-            </Text>
-          )}
-        </Stack>
-      </Box>
-
-      <Box border radius="sm" padding="sm">
-        <Stack gap="sm">
-          <Text weight="semibold" size="sm">
-            版本对比
-          </Text>
-          <Select
-            label="基准版本（旧）"
-            value={baseId}
-            options={versionOptions}
-            onChange={(value) => set(historyDiffBaseAtom, value)}
-          />
-          <Select
-            label="对比版本（新）"
-            value={targetId}
-            options={versionOptions}
-            onChange={(value) => set(historyDiffTargetAtom, value)}
-          />
-          <Row gap="xs" wrap>
-            <Button
-              size="xs"
-              icon="branch"
-              variant="outline"
-              disabled={baseId === '' || targetId === ''}
-              onPress={() => void runDiff(historyId)}
-            >
-              显示差异
-            </Button>
-            <Text muted size="xs">
-              可选任一历史版本或当前磁盘内容。
-            </Text>
-          </Row>
-          {diffState && diffState.skillId === historyId ? (
-            renderDiffResult(diffState.response)
-          ) : (
-            <Text muted size="xs">
-              选择两个版本后点击「显示差异」查看逐行差异。
-            </Text>
-          )}
-        </Stack>
-      </Box>
-
-      <Stack gap="xs">
-        <Text weight="semibold" size="sm">
-          版本时间线（最新在前，共 {versions.length} 个）
-        </Text>
-        {[...versions].reverse().map((version, reversedIndex) => {
-          const index = versions.length - 1 - reversedIndex
-          const label = `v${index + 1}`
-          const isLatest = index === versions.length - 1
-          const editingNote = noteVersionId === version.id
-          return (
-            <Box key={`ver-${version.id}`} border radius="sm" padding="sm">
-              <Stack gap="xs">
-                <Row justify="between" align="center" gap="xs" wrap>
-                  <Row gap="xs" align="center" wrap>
-                    <Badge tone={isLatest ? 'accent' : 'neutral'}>{label}</Badge>
-                    <Badge tone={originTone(version.origin)}>
-                      {versionOriginText(version.origin)}
-                    </Badge>
-                    {isLatest ? <Badge tone="success">最新</Badge> : null}
-                    {version.id === activeVersionId ? (
-                      <Badge tone="success">当前生效</Badge>
-                    ) : null}
-                    <RelativeTime at={version.at} format="long" muted />
-                  </Row>
-                  <Text size="xs" muted>
-                    {version.hash.slice(0, 10)} · {version.fileCount} 个资源
-                  </Text>
-                </Row>
-                <Text size="sm" weight="medium">
-                  {version.note || '（无变更说明）'}
-                </Text>
-                <Text size="xs" muted>
-                  记录时间：{formatTime(version.at)} · SKILL.md {version.size} 字节
-                </Text>
-
-                {editingNote ? (
-                  <Stack gap="xs">
-                    <Input
-                      label="变更说明"
-                      placeholder="为这个版本写说明"
-                      value={noteDraft}
-                      onChange={(value) => set(historyNoteDraftAtom, value)}
-                    />
-                    <Row gap="xs" wrap>
-                      <Button
-                        size="xs"
-                        tone="accent"
-                        icon="check"
-                        onPress={() =>
-                          set(confirmAtom, {
-                            kind: 'annotate',
-                            skillId: historyId,
-                            versionId: version.id,
-                            note: read(historyNoteDraftAtom),
-                            label: `更新 ${label} 的变更说明`
-                          })
-                        }
-                      >
-                        保存说明
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        onPress={() => set(historyNoteVersionAtom, null)}
-                      >
-                        取消
-                      </Button>
-                    </Row>
-                  </Stack>
-                ) : (
-                  <Row gap="xs" wrap>
-                    <Button
-                      size="xs"
-                      icon="edit"
-                      variant="outline"
-                      onPress={() => {
-                        set(historyNoteVersionAtom, version.id)
-                        set(historyNoteDraftAtom, version.note)
-                      }}
-                    >
-                      写变更说明
-                    </Button>
-                    <Button
-                      size="xs"
-                      icon="refresh"
-                      variant="outline"
-                      tone="warning"
-                      disabled={isLatest && !detail.pendingChange}
-                      onPress={() =>
-                        set(confirmAtom, {
-                          kind: 'rollback',
-                          skillId: historyId,
-                          versionId: version.id,
-                          versionLabel: label,
-                          note: '',
-                          label: `回退「${detail.summary.name}」到 ${label}`
-                        })
-                      }
-                    >
-                      回退到此版本
-                    </Button>
-                  </Row>
-                )}
-              </Stack>
-            </Box>
-          )
-        })}
-      </Stack>
-    </Stack>
-  )
+function disabledLocationLabel(location?: string): string {
+  if (location === 'legacy-file') return '旧停用文件'
+  if (location === 'disabled-dir') return '禁用目录'
+  return '未知位置'
 }
 
 function fileChangeStats(fileChanges: FileChange[]): {
@@ -2094,6 +375,1760 @@ function renderFileChangesList(fileChanges: FileChange[]): OrcaNode {
   )
 }
 
+// ---------------------------------------------------------------------------
+// Worker calls
+// ---------------------------------------------------------------------------
+
+async function refreshAll(options?: { silent?: boolean }): Promise<RefreshResult | null> {
+  if (!options?.silent) set(refreshingAtom, true)
+  const previous = read(stateAtom)
+  try {
+    const result = await plugin.request('skills.refresh')
+    set(stateAtom, result)
+    set(errorAtom, null)
+    set(initialLoadingAtom, false)
+
+    const selected = read(selectedSkillIdAtom)
+    if (selected) {
+      if (result.skills.some((skill) => skill.id === selected)) void loadDetail(selected, true)
+      else {
+        set(selectedSkillIdAtom, null)
+        set(detailAtom, null)
+        set(editDraftAtom, null)
+      }
+    } else if (previous === null && result.skills.length > 0) {
+      const first = result.skills.find((skill) => skill.enabled) ?? result.skills[0]
+      set(selectedSkillIdAtom, first.id)
+      void loadDetail(first.id)
+    }
+
+    const historyId = read(historySkillIdAtom)
+    if (historyId && !result.skills.some((skill) => skill.id === historyId)) {
+      set(historySkillIdAtom, null)
+      set(historyDetailAtom, null)
+      set(historyDiffAtom, null)
+    }
+    const shareSrc = read(shareSourceAtom)
+    if (shareSrc && !result.skills.some((skill) => skill.id === shareSrc)) {
+      set(shareSourceAtom, '')
+    }
+    const graphId = read(graphNodeAtom)
+    if (graphId && !result.skills.some((skill) => skill.id === graphId)) {
+      set(graphNodeAtom, null)
+      set(graphPairAtom, null)
+    }
+
+    if (result.baselineCreated > 0) {
+      set(noticeAtom, `已为 ${result.baselineCreated} 个技能建立整目录基线快照（首次扫描自动创建）。`)
+    } else if (result.externalRecorded > 0) {
+      set(noticeAtom, `检测到 ${result.externalRecorded} 个技能目录有外部改动，已自动记录为整目录版本。`)
+    }
+    return result
+  } catch (error) {
+    set(errorAtom, `刷新失败：${describeError(error)}`)
+    set(initialLoadingAtom, false)
+    return null
+  } finally {
+    set(refreshingAtom, false)
+  }
+}
+
+async function loadDetail(id: string, silent = false): Promise<void> {
+  if (!silent) set(detailLoadingAtom, true)
+  try {
+    const detail = await plugin.request('skills.detail', { id })
+    if (read(selectedSkillIdAtom) === id) set(detailAtom, detail)
+  } catch (error) {
+    set(errorAtom, `读取技能详情失败：${describeError(error)}`)
+  } finally {
+    set(detailLoadingAtom, false)
+  }
+}
+
+async function loadHistoryDetail(id: string, resetSelection: boolean): Promise<void> {
+  set(historyLoadingAtom, true)
+  try {
+    const detail = await plugin.request('skills.detail', { id })
+    if (read(historySkillIdAtom) !== id) return
+    set(historyDetailAtom, detail)
+    if (resetSelection) {
+      const versions = detail.versions
+      if (versions.length >= 2) {
+        set(historyDiffBaseAtom, versions[versions.length - 2].id)
+        set(historyDiffTargetAtom, versions[versions.length - 1].id)
+      } else if (versions.length === 1) {
+        set(historyDiffBaseAtom, versions[0].id)
+        set(historyDiffTargetAtom, 'current')
+      } else {
+        set(historyDiffBaseAtom, '')
+        set(historyDiffTargetAtom, '')
+      }
+      set(historyDiffAtom, null)
+      set(historyNoteVersionAtom, null)
+      set(pendingNoteAtom, '')
+    }
+  } catch (error) {
+    set(errorAtom, `读取版本历史失败：${describeError(error)}`)
+  } finally {
+    set(historyLoadingAtom, false)
+  }
+}
+
+async function runRequest(
+  label: string,
+  action: () => Promise<string | null | undefined>
+): Promise<boolean> {
+  set(busyAtom, label)
+  set(errorAtom, null)
+  try {
+    const message = await action()
+    if (message) set(noticeAtom, message)
+    await refreshAll({ silent: true })
+    const selected = read(selectedSkillIdAtom)
+    if (selected) await loadDetail(selected, true)
+    const historyId = read(historySkillIdAtom)
+    if (historyId) await loadHistoryDetail(historyId, false)
+    return true
+  } catch (error) {
+    set(errorAtom, `${label}失败：${describeError(error)}`)
+    return false
+  } finally {
+    set(busyAtom, null)
+    set(confirmAtom, null)
+  }
+}
+
+async function createProposalAction(
+  input: CreateProposalInput,
+  options?: { switchTab?: boolean }
+): Promise<boolean> {
+  const kind = KIND_META[input.kind].label
+  const ok = await runRequest(PROPOSAL_CREATE_LABEL[input.kind], async () => {
+    await plugin.request('proposal.create', input)
+    return `已生成待发布提案（${kind}）：仅保存在插件存储，未改动生效目录。请在「待发布」或下方卡片检查预览、风险与差异后点击「发布提案」确认（发布只对新会话生效）。`
+  })
+  if (ok && options?.switchTab) set(tabAtom, 'proposals')
+  return ok
+}
+
+function selectSkill(id: string): void {
+  set(selectedSkillIdAtom, id)
+  set(editDraftAtom, null)
+  set(detailAtom, null)
+  set(noticeAtom, null)
+  set(confirmAtom, null)
+  void loadDetail(id)
+}
+
+function startEdit(skill: SkillSummary): void {
+  const detail = read(detailAtom)
+  const state = read(stateAtom)
+  const pendingEdit = state?.proposals.find(
+    (proposal) => proposal.kind === 'edit' && proposal.skillId === skill.id
+  )
+  if (pendingEdit && pendingEdit.kind === 'edit') {
+    set(editDraftAtom, {
+      skillId: skill.id,
+      baseHash: pendingEdit.baseHash,
+      baseTreeHash: pendingEdit.baseTreeHash,
+      content: pendingEdit.content,
+      note: pendingEdit.note
+    })
+    set(confirmAtom, null)
+    return
+  }
+  const current = detail && detail.summary.id === skill.id ? detail : null
+  set(editDraftAtom, {
+    skillId: skill.id,
+    baseHash: current?.summary.hash ?? skill.hash,
+    baseTreeHash: current?.summary.treeHash ?? skill.treeHash,
+    content: current?.content ?? '',
+    note: ''
+  })
+  set(confirmAtom, null)
+}
+
+async function submitEditProposal(): Promise<void> {
+  const current = read(editDraftAtom)
+  if (!current) return
+  const state = read(stateAtom)
+  const skill = state?.skills.find((item) => item.id === current.skillId)
+  if (!skill) {
+    set(errorAtom, '目标技能已不存在。')
+    return
+  }
+  if (current.content.trim() === '') {
+    set(errorAtom, 'SKILL.md 内容不能为空。')
+    return
+  }
+  const issues = analyzeSkillContent(current.content, { dirName: skill.dirName })
+  const errors = issues.filter((issue) => issue.level === 'error')
+  if (errors.length > 0) {
+    set(errorAtom, `草稿未通过风险检查：${errors.map((issue) => issue.message).join('；')}`)
+    return
+  }
+  const detail = read(detailAtom)
+  const baseContent = detail?.summary.id === skill.id ? detail.content : ''
+  if (current.content === baseContent) {
+    set(errorAtom, '内容与当前生效内容相同，无需生成草稿。')
+    return
+  }
+  const ok = await createProposalAction({
+    kind: 'edit',
+    skillId: skill.id,
+    baseHash: current.baseHash,
+    baseTreeHash: current.baseTreeHash,
+    content: current.content,
+    note: current.note
+  })
+  if (ok) set(editDraftAtom, null)
+}
+
+function requestPublishProposal(summary: ProposalSummary): void {
+  if (!summary.preview.valid || summary.preview.blocking) {
+    set(
+      errorAtom,
+      summary.preview.staleReason ??
+        (summary.preview.blocking
+          ? '风险检查存在阻断项，不能发布；请丢弃该提案并修正后重新生成。'
+          : '该提案当前不可发布。')
+    )
+    return
+  }
+  set(errorAtom, null)
+  set(publishNoteAtom, summary.note)
+  set(confirmAtom, {
+    kind: 'publishProposal',
+    proposalId: summary.id,
+    label: `发布提案：${summary.preview.title}`
+  })
+}
+
+function requestDiscardProposal(summary: ProposalSummary): void {
+  set(confirmAtom, {
+    kind: 'discardProposal',
+    proposalId: summary.id,
+    label: `丢弃提案「${summary.preview.title}」`
+  })
+}
+
+function prepareShare(skillId: string): void {
+  set(shareSourceAtom, skillId)
+  set(confirmAtom, null)
+  set(tabAtom, 'sharing')
+}
+
+function openHistory(skillId: string): void {
+  set(confirmAtom, null)
+  set(tabAtom, 'history')
+  set(historySkillIdAtom, skillId)
+  void loadHistoryDetail(skillId, true)
+}
+
+function selectGraphNode(id: string): void {
+  set(graphNodeAtom, id)
+  set(graphPairAtom, null)
+}
+
+async function runDiff(skillId: string): Promise<void> {
+  const from = read(historyDiffBaseAtom)
+  const to = read(historyDiffTargetAtom)
+  if (!from || !to) {
+    set(errorAtom, '请选择基准版本与对比版本。')
+    return
+  }
+  set(busyAtom, '计算版本差异')
+  set(errorAtom, null)
+  try {
+    const response = await plugin.request('history.diff', { id: skillId, from, to })
+    set(historyDiffAtom, { skillId, response })
+  } catch (error) {
+    set(errorAtom, `对比失败：${describeError(error)}`)
+  } finally {
+    set(busyAtom, null)
+  }
+}
+
+async function runPendingCheck(skillId: string): Promise<void> {
+  await loadHistoryDetail(skillId, false)
+  const detail = read(historyDetailAtom)
+  if (!detail) return
+  if (detail.pendingChange) {
+    set(
+      noticeAtom,
+      detail.pendingFileChanges.length > 0
+        ? `检测到未记录的文件变化（${detail.pendingFileChanges.length} 个文件），请查看下方差异。`
+        : '检测到未记录的修改，请查看下方差异。'
+    )
+  } else if (detail.pendingResourcesChanged) set(noticeAtom, '仅资源文件与最新快照不一致。')
+  else set(noticeAtom, '磁盘当前内容与最新快照一致。')
+}
+
+// ---------------------------------------------------------------------------
+// Confirmation text and execution
+// ---------------------------------------------------------------------------
+
+function describeConfirm(action: ConfirmAction): string {
+  const state = read(stateAtom)
+  const skillName = (id: string) => state?.skills.find((skill) => skill.id === id)?.name ?? id
+  switch (action.kind) {
+    case 'publishProposal': {
+      const summary = state?.proposals.find((proposal) => proposal.id === action.proposalId)
+      if (!summary) return '该待发布提案已不存在（可能已在其他面板发布或丢弃）。'
+      return `将发布待发布提案「${summary.preview.title}」：确认后才会执行对应操作并写入生效目录（需要时先自动快照当前整目录），随后记录版本并移除提案。发布只对新会话生效：运行中的旧会话不受影响，之后新启动的会话才会加载新结果；请确认下方风险检查与差异预览。`
+    }
+    case 'discardProposal': {
+      const summary = state?.proposals.find((proposal) => proposal.id === action.proposalId)
+      return `将丢弃待发布提案${summary ? `「${summary.preview.title}」` : ''}：只会删除插件存储里的提案记录，不会改动生效目录、技能文件或版本历史。`
+    }
+    case 'annotate': {
+      const detail = read(historyDetailAtom)
+      const index = detail?.versions.findIndex((version) => version.id === action.versionId) ?? -1
+      const label = index >= 0 ? `v${index + 1}` : action.versionId
+      return `将把 ${label} 的变更说明更新为：${action.note.trim() || '（空）'}。`
+    }
+    case 'record':
+      return `将把「${skillName(action.skillId)}」当前目录树（SKILL.md 与全部资源文件）记录为新版本${action.note.trim() ? `，说明：${action.note.trim()}` : ''}（只更新版本快照，不修改生效目录）。`
+  }
+}
+
+function confirmTone(action: ConfirmAction): Tone {
+  if (action.kind === 'discardProposal') return 'danger'
+  return 'accent'
+}
+
+async function executeConfirm(): Promise<void> {
+  const action = read(confirmAtom)
+  if (!action) return
+  if (action.kind === 'publishProposal') {
+    const note = read(publishNoteAtom)
+    await runRequest('发布提案', async () => {
+      const result = await plugin.request('proposal.publish', { id: action.proposalId, note })
+      set(editDraftAtom, null)
+      set(historyDiffAtom, null)
+      const backup = result.backupVersionId
+        ? `；发布前已自动快照当前版本（${result.backupVersionId}）`
+        : ''
+      const version = result.versionId ? `（版本 ${result.versionId}）` : ''
+      return `已发布提案：${result.message}${version}${backup}。发布只对新会话生效，运行中的旧会话不受影响。`
+    })
+  } else if (action.kind === 'discardProposal') {
+    await runRequest('丢弃提案', async () => {
+      await plugin.request('proposal.discard', { id: action.proposalId })
+      return '已丢弃待发布提案；生效目录与版本历史未发生改变。'
+    })
+  } else if (action.kind === 'record') {
+    await runRequest('记录当前内容', async () => {
+      const result = await plugin.request('history.recordCurrent', {
+        id: action.skillId,
+        note: action.note
+      })
+      set(pendingNoteAtom, '')
+      return `已将当前目录树记录为新版本（${result.version.id}，${versionOriginText(result.version.origin)}）。`
+    })
+  } else if (action.kind === 'annotate') {
+    await runRequest('更新变更说明', async () => {
+      await plugin.request('history.annotate', {
+        id: action.skillId,
+        versionId: action.versionId,
+        note: action.note
+      })
+      set(historyNoteVersionAtom, null)
+      return '变更说明已更新。'
+    })
+  }
+}
+
+function versionOriginText(origin: VersionOrigin): string {
+  return ORIGIN_LABELS[origin] ?? origin
+}
+
+// ---------------------------------------------------------------------------
+// Root panel
+// ---------------------------------------------------------------------------
+
+export function setup(ctx: PanelContext): void {
+  ctx.subscriptions.push(
+    plugin.on('skills.changed', () => {
+      void refreshAll({ silent: true })
+    })
+  )
+  void refreshAll()
+}
+
+export default function Panel() {
+  const state = read(stateAtom)
+  const loading = read(initialLoadingAtom)
+  const refreshing = read(refreshingAtom)
+  const busy = read(busyAtom)
+  const error = read(errorAtom)
+  const notice = read(noticeAtom)
+  const tab = read(tabAtom)
+  const confirm = read(confirmAtom)
+  const pendingCount = state?.proposals.length ?? 0
+
+  return (
+    <Stack gap="md">
+      <Row justify="between" align="center">
+        <Heading level={2}>技能面板</Heading>
+        <Row gap="xs" align="center">
+          {state ? <Badge tone="neutral">{state.skills.length} 个技能</Badge> : null}
+          {pendingCount > 0 ? <Badge tone="warning">{pendingCount} 个待发布</Badge> : null}
+          <IconButton
+            icon="refresh"
+            label="刷新扫描"
+            tooltip="重新扫描技能目录并检测外部改动"
+            variant="ghost"
+            size="sm"
+            disabled={busy !== null || refreshing}
+            onPress={() => void refreshAll()}
+          />
+        </Row>
+      </Row>
+
+      {state ? (
+        <Text muted size="xs">
+          扫描目录：全局 {state.roots.globalSkillsDir}（禁用：{state.roots.globalSkillsDir}-disabled）·
+          Bot {state.roots.botsDir} · 上次扫描 {formatTime(state.scannedAt)}
+        </Text>
+      ) : null}
+
+      {loading ? (
+        <Row gap="xs" align="center">
+          <Spinner label="正在扫描技能" />
+          <Text muted size="sm">正在扫描技能目录并建立整目录基线快照…</Text>
+        </Row>
+      ) : null}
+
+      {busy !== null ? (
+        <Row gap="xs" align="center">
+          <Spinner label="处理中" />
+          <Text muted size="sm">正在执行：{busy}</Text>
+        </Row>
+      ) : null}
+
+      {error ? (
+        <Callout tone="danger" title="操作未完成" icon="error">
+          <Text size="sm">{error}</Text>
+        </Callout>
+      ) : null}
+
+      {notice ? (
+        <Callout tone="success" title="提示" icon="check">
+          <Text size="sm">{notice}</Text>
+        </Callout>
+      ) : null}
+
+      {confirm ? renderConfirm(confirm) : null}
+
+      {state ? (
+        <Tabs label="功能导航" value={tab} onChange={(value) => set(tabAtom, value)}>
+          <Tab value="skills" label="技能" icon="puzzle">
+            {tab === 'skills' ? renderSkillsTab(state) : null}
+          </Tab>
+          <Tab
+            value="proposals"
+            label={pendingCount > 0 ? `待发布 (${pendingCount})` : '待发布'}
+            icon="upload"
+          >
+            {tab === 'proposals' ? renderProposalsTab(state) : null}
+          </Tab>
+          <Tab value="history" label="版本与变更" icon="layers">
+            {tab === 'history' ? renderHistoryTab(state) : null}
+          </Tab>
+          <Tab value="sharing" label="共享" icon="link">
+            {tab === 'sharing' ? renderSharingTab(state) : null}
+          </Tab>
+          <Tab value="graph" label="关系图" icon="branch">
+            {tab === 'graph' ? renderGraphTab(state) : null}
+          </Tab>
+        </Tabs>
+      ) : null}
+
+      {!state && !loading && !error ? (
+        <EmptyState
+          title="暂无技能数据"
+          description="点击右上角的刷新按钮重新扫描技能目录。"
+          icon="search"
+        />
+      ) : null}
+    </Stack>
+  )
+}
+
+function renderConfirm(action: ConfirmAction): OrcaNode {
+  const busy = read(busyAtom)
+  const state = read(stateAtom)
+  const proposal =
+    action.kind === 'publishProposal' || action.kind === 'discardProposal'
+      ? state?.proposals.find((item) => item.id === action.proposalId) ?? null
+      : null
+  const publishBlocked =
+    action.kind === 'publishProposal' &&
+    (proposal === null || !proposal.preview.valid || proposal.preview.blocking)
+  return (
+    <Card title="确认操作" description={action.label}>
+      <Stack gap="sm">
+        <Text size="sm">{describeConfirm(action)}</Text>
+
+        {action.kind === 'publishProposal' && proposal ? (
+          <Stack gap="sm">
+            {renderProposalPreviewBody(proposal)}
+            <Input
+              label="发布说明（可选，写入新版本时间线）"
+              placeholder="例如：补充发布说明"
+              value={read(publishNoteAtom)}
+              onChange={(value) => set(publishNoteAtom, value)}
+            />
+            <Callout tone="accent" icon="info">
+              <Text size="xs">
+                发布只对新会话生效：运行中的旧会话不受影响，之后新启动的会话才会重新扫描并加载新结果。
+              </Text>
+            </Callout>
+          </Stack>
+        ) : null}
+
+        {action.kind === 'publishProposal' && !proposal ? (
+          <Callout tone="warning" icon="warning">
+            <Text size="xs">提案已不存在（可能已在其他面板发布或丢弃），请取消后刷新。</Text>
+          </Callout>
+        ) : null}
+
+        {publishBlocked && proposal ? (
+          <Callout tone="danger" icon="error">
+            <Text size="xs">
+              {proposal.preview.staleReason ??
+                '风险检查存在阻断项或提案已失效，当前不能确认发布；请丢弃后修正重新生成。'}
+            </Text>
+          </Callout>
+        ) : null}
+
+        <Text muted size="xs">
+          这是二次确认：只有点击「确认执行」后才会写入磁盘或修改版本记录；默认只读展示。对生效目录/技能目录的写入只对之后新开的会话生效，运行中的旧会话不受影响。
+        </Text>
+        <Row gap="xs" wrap>
+          <Button
+            tone={confirmTone(action)}
+            icon="check"
+            disabled={busy !== null || publishBlocked}
+            onPress={() => void executeConfirm()}
+          >
+            确认执行
+          </Button>
+          <Button
+            variant="ghost"
+            disabled={busy !== null}
+            onPress={() => set(confirmAtom, null)}
+          >
+            取消
+          </Button>
+        </Row>
+      </Stack>
+    </Card>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Proposals (pending changes) preview and cards
+// ---------------------------------------------------------------------------
+
+function renderIssueList(summary: ProposalSummary): OrcaNode {
+  const preview = summary.preview
+  if (preview.issues.length === 0) {
+    return (
+      <Text size="xs" tone="success">
+        风险检查通过（frontmatter、非空内容、破坏性命令检查未发现问题）。
+      </Text>
+    )
+  }
+  return (
+    <Stack gap="xs">
+      {preview.issues.map((issue: RiskIssue, index: number) => {
+        const blocks = preview.blocking && issue.level === 'error'
+        return (
+          <Callout
+            key={`issue-${summary.id}-${index}`}
+            tone={blocks ? 'danger' : 'warning'}
+            icon={blocks ? 'error' : 'warning'}
+            title={blocks ? '阻止发布' : issue.level === 'error' ? '风险提示（不阻止发布）' : '提示'}
+          >
+            <Text size="xs">{issue.message}</Text>
+          </Callout>
+        )
+      })}
+    </Stack>
+  )
+}
+
+function renderProposalPreviewBody(summary: ProposalSummary): OrcaNode {
+  const preview = summary.preview
+  return (
+    <Stack gap="xs">
+      <Text size="xs">{preview.description}</Text>
+      {preview.details.map((line, index) => (
+        <Text key={`detail-${summary.id}-${index}`} size="xs" muted>
+          · {line}
+        </Text>
+      ))}
+      {preview.stale && preview.staleReason ? (
+        <Callout tone="danger" icon="error" title="提案当前不可发布">
+          <Text size="xs">{preview.staleReason}</Text>
+        </Callout>
+      ) : null}
+      <Stack gap="xs">
+        <Text weight="semibold" size="xs">
+          风险检查
+        </Text>
+        {renderIssueList(summary)}
+      </Stack>
+      {preview.fileChanges.length > 0 ? (
+        <Stack gap="xs">
+          <Text weight="semibold" size="xs">
+            文件级差异预览（{preview.fileChanges.length} 个文件）
+          </Text>
+          {renderFileChangesList(preview.fileChanges)}
+        </Stack>
+      ) : null}
+      {preview.contentPreview !== undefined && preview.fileChanges.length === 0 ? (
+        <Stack gap="xs">
+          <Text weight="semibold" size="xs">
+            SKILL.md 内容预览
+          </Text>
+          <CodeView code={preview.contentPreview} label="SKILL.md" wrap maxHeight="md" />
+        </Stack>
+      ) : null}
+    </Stack>
+  )
+}
+
+function renderProposalCard(summary: ProposalSummary): OrcaNode {
+  const meta = KIND_META[summary.kind]
+  const preview = summary.preview
+  const canPublish = preview.valid && !preview.blocking
+  return (
+    <Box key={`proposal-${summary.id}`} border radius="sm" padding="sm">
+      <Stack gap="xs">
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Row gap="xs" wrap align="center">
+            <Badge tone={meta.tone}>{meta.label}</Badge>
+            <Text weight="semibold" size="sm">
+              {preview.title}
+            </Text>
+            {canPublish ? (
+              <Badge tone="success">可发布</Badge>
+            ) : (
+              <Badge tone="danger">当前不可发布</Badge>
+            )}
+          </Row>
+          <RelativeTime at={summary.createdAt} format="long" muted />
+        </Row>
+        {renderProposalPreviewBody(summary)}
+        {summary.note.trim() !== '' ? (
+          <Text size="xs">变更说明：{summary.note}</Text>
+        ) : null}
+        <Row gap="xs" wrap align="center">
+          <Button
+            size="sm"
+            icon="upload"
+            tone="accent"
+            variant="outline"
+            disabled={!canPublish}
+            onPress={() => requestPublishProposal(summary)}
+          >
+            发布提案
+          </Button>
+          <Button
+            size="sm"
+            icon="delete"
+            variant="outline"
+            tone="danger"
+            onPress={() => requestDiscardProposal(summary)}
+          >
+            丢弃提案
+          </Button>
+          {!canPublish ? (
+            <Text size="xs" tone="danger">
+              {preview.staleReason ??
+                (preview.blocking ? '存在阻断风险项，修复后才能发布。' : '当前不可发布')}
+            </Text>
+          ) : null}
+        </Row>
+        <Text muted size="xs">
+          发布前会自动快照当前版本；发布只对新会话生效，运行中的旧会话不受影响。
+        </Text>
+      </Stack>
+    </Box>
+  )
+}
+
+function renderProposalsTab(state: RefreshResult): OrcaNode {
+  return (
+    <Stack gap="md">
+      <Callout tone="accent" icon="info" title="待发布提案（草稿）">
+        <Text size="xs">
+          所有写操作（编辑、新建、共享、停用/启用、删除、回退、恢复）都先生成待发布提案，只保存在插件存储中，不改动生效目录或技能文件。请检查每个提案的预览、风险检查与文件级差异，点击「发布提案」并二次确认后才会写入生效目录/记录版本；发布前自动快照当前版本，发布只对新会话生效（运行中的旧会话不受影响）。不需要的提案可以丢弃。
+        </Text>
+      </Callout>
+      {state.proposals.length === 0 ? (
+        <EmptyState
+          title="没有待发布提案"
+          description="在「技能」「版本与变更」「共享」或回收站中执行操作会先生成待发布提案，在这里检查差异与风险后发布或丢弃。"
+          icon="upload"
+        />
+      ) : (
+        state.proposals.map((proposal) => renderProposalCard(proposal))
+      )}
+    </Stack>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// 技能 tab
+// ---------------------------------------------------------------------------
+
+function renderSkillsTab(state: RefreshResult): OrcaNode {
+  const selectedId = read(selectedSkillIdAtom)
+  const detail = read(detailAtom)
+  const filter = read(skillFilterAtom)
+  const query = read(skillSearchAtom).trim().toLowerCase()
+  const createOpen = read(createOpenAtom)
+
+  const options = [
+    { value: 'all', label: '全部来源' },
+    { value: 'global', label: '全局技能' },
+    ...state.bots.map((bot) => ({ value: `bot:${bot.id}`, label: `Bot：${bot.name}（${bot.id}）` }))
+  ]
+
+  const matches = (skill: SkillSummary): boolean => {
+    if (filter === 'global' && skill.source !== 'global') return false
+    if (filter.startsWith('bot:') && skill.botId !== filter.slice(4)) return false
+    if (query !== '') {
+      const haystack = `${skill.name} ${skill.dirName} ${skill.description} ${skill.botName ?? ''} ${skill.botId ?? ''}`.toLowerCase()
+      if (!haystack.includes(query)) return false
+    }
+    return true
+  }
+  const activeSkills = state.skills.filter((skill) => skill.enabled)
+  const disabledSkills = state.skills.filter((skill) => !skill.enabled)
+  const filteredActive = activeSkills.filter(matches)
+  const filteredDisabled = disabledSkills.filter(matches)
+
+  return (
+    <Stack gap="md">
+      <Row gap="xs" align="end" wrap>
+        <Input
+          label="搜索技能"
+          labelHidden
+          placeholder="按名称、描述或 bot 搜索"
+          type="search"
+          value={read(skillSearchAtom)}
+          onChange={(value) => set(skillSearchAtom, value)}
+        />
+        <Select
+          label="来源筛选"
+          labelHidden
+          value={filter}
+          options={options}
+          onChange={(value) => set(skillFilterAtom, value)}
+        />
+      </Row>
+
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Text muted size="xs">
+          启用中 {filteredActive.length} / {activeSkills.length} · 已停用 {disabledSkills.length} · 共{' '}
+          {state.skills.length} 个技能
+          {state.warnings.length > 0 ? ` · ${state.warnings.length} 条扫描提示` : ''}
+        </Text>
+        <Button
+          size="sm"
+          variant="outline"
+          icon={createOpen ? 'collapse' : 'add'}
+          onPress={() => {
+            set(createOpenAtom, !createOpen)
+            set(confirmAtom, null)
+          }}
+        >
+          {createOpen ? '收起新建' : '新建技能'}
+        </Button>
+      </Row>
+
+      {state.warnings.length > 0 ? (
+        <Collapsible
+          title={`扫描提示（${state.warnings.length}）`}
+          description="以下目录或软链接被跳过，未纳入技能列表"
+        >
+          <Stack gap="xs">
+            {state.warnings.map((warning, index) => (
+              <Text key={`warn-${index}`} size="xs" muted>
+                {warning}
+              </Text>
+            ))}
+          </Stack>
+        </Collapsible>
+      ) : null}
+
+      {createOpen ? renderCreateForm(state) : null}
+
+      {filteredActive.length === 0 ? (
+        <EmptyState
+          title="没有匹配的启用技能"
+          description={
+            state.skills.length === 0
+              ? '在全局技能目录或 bot 的 skills 目录创建技能后，点击刷新扫描。'
+              : '调整搜索关键词或来源筛选试试；已停用的技能显示在下方「已停用技能」区域。'
+          }
+          icon="search"
+        />
+      ) : (
+        <List label="技能列表">
+          {filteredActive.map((skill) => (
+            <ListItem
+              key={`skill-${skill.id}`}
+              icon={skill.source === 'global' ? 'globe' : 'bot'}
+              title={skill.name}
+              description={skillListDescription(skill)}
+              current={selectedId === skill.id}
+              onPress={() => selectSkill(skill.id)}
+            />
+          ))}
+        </List>
+      )}
+
+      {selectedId ? (
+        renderSkillDetail(state, detail)
+      ) : (
+        <Callout tone="neutral" icon="info" title="查看技能">
+          <Text size="sm">
+            点击上方技能可查看整目录版本状态、待发布提案与 SKILL.md 内容。编辑、停用、删除等操作都先生成待发布提案，确认发布后才写入生效目录。
+          </Text>
+        </Callout>
+      )}
+
+      {renderDisabledSection(state, filteredDisabled, disabledSkills.length)}
+      {renderTrash(state)}
+    </Stack>
+  )
+}
+
+function skillListDescription(skill: SkillSummary): string {
+  const parts = [sourceLabel(skill)]
+  const description = truncate(skill.description, 70)
+  parts.push(description !== '' ? description : '（无描述）')
+  parts.push(`${skill.versionCount} 个版本 · ${skill.resourceCount} 个资源`)
+  if (skill.isSymlink) parts.push('软链接')
+  if (skill.fileIsSymlink) parts.push('SKILL.md 软链接')
+  if (skill.provenance) parts.push(skill.provenance.mode === 'symlink' ? '软链接共享' : '复制共享')
+  if (skill.pendingProposalCount > 0) parts.push(`${skill.pendingProposalCount} 个待发布提案`)
+  if (skill.changedSinceSnapshot) parts.push('有未快照改动')
+  return parts.join(' · ')
+}
+
+function renderDisabledSection(
+  state: RefreshResult,
+  filteredDisabled: SkillSummary[],
+  totalDisabled: number
+): OrcaNode {
+  return (
+    <Card
+      title={`已停用技能（${totalDisabled}）`}
+      description="停用的技能位于独立的 skills-disabled 目录（不被扫描加载）；旧机制的 SKILL.md.disabled 也会在这里显示。可查看并一键生成启用提案（发布后移回生效目录）。"
+    >
+      <Stack gap="xs">
+        {totalDisabled === 0 ? (
+          <Text muted size="xs">
+            当前没有已停用的技能。停用操作会先生成待发布提案，发布后把整个技能目录移动到禁用目录。
+          </Text>
+        ) : null}
+        {totalDisabled > 0 && filteredDisabled.length === 0 ? (
+          <Text muted size="xs">
+            没有匹配当前搜索/筛选条件的已停用技能。
+          </Text>
+        ) : null}
+        {filteredDisabled.map((skill) => (
+          <Box key={`disabled-${skill.id}`} background="muted" radius="sm" padding="xs">
+            <Stack gap="xs">
+              <Row justify="between" align="center" gap="xs" wrap>
+                <Row gap="xs" wrap align="center">
+                  <Badge tone="warning">已停用</Badge>
+                  <Text size="sm" weight="medium">
+                    {skill.name}
+                  </Text>
+                  <Badge tone="neutral">{sourceLabel(skill)}</Badge>
+                  <Badge tone="neutral">{disabledLocationLabel(skill.disabledLocation)}</Badge>
+                  {skill.pendingProposalCount > 0 ? (
+                    <Badge tone="accent">{skill.pendingProposalCount} 个待发布提案</Badge>
+                  ) : null}
+                </Row>
+                <RelativeTime at={skill.mtimeMs} format="short" muted />
+              </Row>
+              <Text size="xs" muted>
+                位置：{skill.dirPath}
+              </Text>
+              <Row gap="xs" wrap>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  icon="search"
+                  onPress={() => selectSkill(skill.id)}
+                >
+                  查看
+                </Button>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  tone="success"
+                  icon="play"
+                  onPress={() =>
+                    void createProposalAction({ kind: 'enable', skillId: skill.id }, { switchTab: true })
+                  }
+                >
+                  一键移回启用（生成提案）
+                </Button>
+              </Row>
+            </Stack>
+          </Box>
+        ))}
+        {state.proposals.filter((proposal) => proposal.kind === 'enable').length > 0 ? (
+          <Text size="xs" muted>
+            已有待发布的启用提案；请到「待发布」检查预览后发布。
+          </Text>
+        ) : null}
+      </Stack>
+    </Card>
+  )
+}
+
+function renderCreateForm(state: RefreshResult): OrcaNode {
+  const form = read(createFormAtom)
+  const scopeValue = form.scope === 'global' ? 'global' : `bot:${form.botId}`
+  const scopeOptions = [
+    { value: 'global', label: '全局技能（~/.qoder-cn/skills）' },
+    ...state.bots.map((bot) => ({ value: `bot:${bot.id}`, label: `Bot：${bot.name}（${bot.id}）` }))
+  ]
+  return (
+    <Card
+      title="新建技能"
+      description="先生成待发布的新建提案（含内容预览与风险检查）；确认发布后才会创建目录与 SKILL.md 并记录初始版本，仅对新会话生效。"
+    >
+      <Stack gap="sm">
+        <Select
+          label="创建位置"
+          value={scopeValue}
+          options={scopeOptions}
+          onChange={(value) =>
+            update(createFormAtom, (current) =>
+              value === 'global'
+                ? { ...current, scope: 'global' as const }
+                : { ...current, scope: 'bot' as const, botId: value.slice(4) }
+            )
+          }
+        />
+        <Input
+          label="目录名"
+          placeholder="例如 my-skill（字母、数字、点、下划线、连字符）"
+          value={form.dirName}
+          onChange={(value) => update(createFormAtom, (current) => ({ ...current, dirName: value }))}
+        />
+        <Input
+          label="技能名称"
+          placeholder="默认与目录名相同"
+          value={form.name}
+          onChange={(value) => update(createFormAtom, (current) => ({ ...current, name: value }))}
+        />
+        <Input
+          label="描述"
+          placeholder="一句话说明技能用途"
+          value={form.description}
+          onChange={(value) =>
+            update(createFormAtom, (current) => ({ ...current, description: value }))
+          }
+        />
+        <Textarea
+          label="初始内容（可选）"
+          rows={5}
+          placeholder="留空则自动生成带 frontmatter 的模板"
+          value={form.content}
+          onChange={(value) => update(createFormAtom, (current) => ({ ...current, content: value }))}
+        />
+        <Row gap="xs" wrap>
+          <Button
+            size="sm"
+            variant="outline"
+            icon="add"
+            onPress={() => {
+              const current = read(createFormAtom)
+              if (current.dirName.trim() === '') {
+                set(errorAtom, '请填写技能目录名。')
+                return
+              }
+              if (current.scope === 'bot' && current.botId === '') {
+                set(errorAtom, '请选择要创建技能的 bot。')
+                return
+              }
+              set(errorAtom, null)
+              const name = current.name.trim()
+              const description = current.description.trim()
+              const content = current.content.trim() !== '' ? current.content : undefined
+              const input: CreateProposalInput = {
+                kind: 'create',
+                scope: current.scope,
+                dirName: current.dirName.trim(),
+                ...(current.scope === 'bot' ? { botId: current.botId } : {}),
+                ...(name !== '' ? { name } : {}),
+                ...(description !== '' ? { description } : {}),
+                ...(content !== undefined ? { content } : {})
+              }
+              void createProposalAction(input, { switchTab: true }).then((ok) => {
+                if (ok) {
+                  set(createOpenAtom, false)
+                  set(createFormAtom, emptyCreateForm())
+                }
+              })
+            }}
+          >
+            生成新建提案
+          </Button>
+          <Button size="sm" variant="ghost" onPress={() => set(createOpenAtom, false)}>
+            取消
+          </Button>
+        </Row>
+      </Stack>
+    </Card>
+  )
+}
+
+function renderSkillDetail(state: RefreshResult, detail: SkillDetail | null): OrcaNode {
+  const selectedId = read(selectedSkillIdAtom)
+  const loading = read(detailLoadingAtom)
+  const draft = read(editDraftAtom)
+  const contentMode = read(contentModeAtom)
+  const skill = state.skills.find((item) => item.id === selectedId)
+  if (!skill) return null
+  const editing = Boolean(draft && draft.skillId === skill.id)
+  const joinedDetail = detail && detail.summary.id === skill.id ? detail : null
+  const versions = joinedDetail?.versions ?? []
+  const activeIndex = versions.findIndex((version) => version.id === skill.activeVersionId)
+  const activeLabel = activeIndex >= 0 ? `v${activeIndex + 1}` : '未记录'
+  const relatedProposals = state.proposals.filter(
+    (proposal) => proposalTargetId(proposal) === skill.id
+  )
+  const pendingEdit = relatedProposals.find((proposal) => proposal.kind === 'edit')
+
+  return (
+    <Card title={`技能详情：${skill.name}`} description={skill.description || '（无描述）'}>
+      <Stack gap="sm">
+        <Row gap="xs" wrap>
+          <Badge tone={skill.source === 'global' ? 'accent' : 'neutral'}>{sourceLabel(skill)}</Badge>
+          <Badge tone={skill.enabled ? 'success' : 'warning'}>
+            {skill.enabled ? '已启用' : '已停用'}
+          </Badge>
+          {!skill.enabled ? (
+            <Badge tone="neutral">{disabledLocationLabel(skill.disabledLocation)}</Badge>
+          ) : null}
+          {skill.isSymlink ? <Badge tone="accent">软链接</Badge> : null}
+          {skill.fileIsSymlink ? <Badge tone="accent">SKILL.md 为软链接</Badge> : null}
+          <Badge tone="neutral">{skill.versionCount} 个版本</Badge>
+          {relatedProposals.length > 0 ? (
+            <Badge tone="warning">{relatedProposals.length} 个待发布提案</Badge>
+          ) : null}
+          {skill.provenance ? (
+            <Badge tone="neutral">
+              {skill.provenance.mode === 'symlink' ? '软链接共享' : '复制共享'}
+            </Badge>
+          ) : null}
+        </Row>
+
+        <Box border radius="sm" padding="sm" background="muted">
+          <Stack gap="xs">
+            <Row gap="xs" wrap align="center">
+              <Badge tone={skill.enabled ? 'success' : 'warning'}>
+                {skill.enabled ? `当前生效版本：${activeLabel}` : `当前记录版本：${activeLabel}`}
+              </Badge>
+              <Text size="xs" muted>
+                文件 SKILL.md · SKILL.md 哈希 {skill.hash.slice(0, 10)} · 目录树哈希{' '}
+                {skill.treeHash.slice(0, 10)}
+              </Text>
+            </Row>
+            {!skill.enabled ? (
+              <Text size="xs" muted>
+                该技能已停用（{disabledLocationLabel(skill.disabledLocation)}：{skill.dirPath}），
+                不在生效目录中，新会话不会加载；可点击「启用（生成提案）」并发布后移回生效目录。
+              </Text>
+            ) : null}
+            <Row gap="xs" wrap align="center">
+              <Badge tone={relatedProposals.length > 0 ? 'warning' : 'neutral'}>
+                {relatedProposals.length > 0
+                  ? `待发布提案：${relatedProposals.length} 个`
+                  : '待发布提案：无'}
+              </Badge>
+            </Row>
+            <Text size="xs" muted>
+              编辑只生成待发布草稿；停用/启用、删除、回退等也都先生成待发布提案，不改动生效目录或技能文件。点击「发布提案」并二次确认后才会写入生效目录，且只对新会话生效——运行中的旧会话不受影响。
+            </Text>
+          </Stack>
+        </Box>
+
+        {loading ? (
+          <Row gap="xs" align="center">
+            <Spinner label="读取技能详情" />
+            <Text muted size="xs">
+              正在读取技能详情…
+            </Text>
+          </Row>
+        ) : null}
+
+        <KeyValue
+          items={[
+            { label: '技能标识', value: skill.id, code: true },
+            { label: '目录', value: skill.dirPath, code: true },
+            ...(skill.realDirPath !== skill.dirPath
+              ? [{ label: '实际路径', value: skill.realDirPath, code: true }]
+              : []),
+            ...(skill.symlinkTarget
+              ? [{ label: '软链接目标', value: skill.symlinkTarget, code: true }]
+              : []),
+            { label: 'SKILL.md 哈希', value: skill.hash.slice(0, 16), code: true },
+            { label: '目录树哈希', value: skill.treeHash.slice(0, 16), code: true },
+            { label: 'SKILL.md 大小', value: `${skill.size} 字节` },
+            { label: '资源文件', value: `${skill.resourceCount} 个` },
+            ...(skill.provenance
+              ? [
+                  {
+                    label: '来源记录',
+                    value: `${skill.provenance.fromLabel} · ${
+                      skill.provenance.mode === 'symlink' ? '软链接' : '复制'
+                    } · ${formatTime(skill.provenance.at)}`
+                  }
+                ]
+              : [])
+          ]}
+        />
+
+        <Row gap="xs" align="center" wrap>
+          <Text muted size="xs">
+            最后修改：
+          </Text>
+          {skill.mtimeMs > 0 ? (
+            <RelativeTime at={skill.mtimeMs} format="long" muted />
+          ) : (
+            <Text muted size="xs">
+              未知
+            </Text>
+          )}
+        </Row>
+
+        <Row gap="xs" wrap>
+          <Button
+            size="sm"
+            icon="edit"
+            variant={editing ? 'solid' : 'outline'}
+            onPress={() => startEdit(skill)}
+          >
+            {editing ? '编辑中' : pendingEdit ? '继续编辑草稿' : '编辑草稿'}
+          </Button>
+          {skill.enabled ? (
+            <Button
+              size="sm"
+              icon="pause"
+              variant="outline"
+              tone="warning"
+              onPress={() =>
+                void createProposalAction({ kind: 'disable', skillId: skill.id })
+              }
+            >
+              停用（生成提案）
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              icon="play"
+              variant="outline"
+              tone="success"
+              onPress={() => void createProposalAction({ kind: 'enable', skillId: skill.id })}
+            >
+              启用（生成提案）
+            </Button>
+          )}
+          <Button size="sm" icon="link" variant="outline" onPress={() => prepareShare(skill.id)}>
+            共享给其他 bot
+          </Button>
+          <Button
+            size="sm"
+            icon="delete"
+            variant="outline"
+            tone="danger"
+            onPress={() => void createProposalAction({ kind: 'delete', skillId: skill.id })}
+          >
+            删除（生成提案）
+          </Button>
+          <Button size="sm" icon="layers" variant="ghost" onPress={() => openHistory(skill.id)}>
+            版本历史
+          </Button>
+        </Row>
+
+        {editing && draft ? (
+          renderEditor(skill, joinedDetail, draft)
+        ) : (
+          <Stack gap="sm">
+            {relatedProposals.length > 0 ? (
+              <Stack gap="xs">
+                <Text weight="semibold" size="sm">
+                  该技能的待发布提案（{relatedProposals.length}）
+                </Text>
+                {relatedProposals.map((proposal) => renderProposalCard(proposal))}
+              </Stack>
+            ) : null}
+            {renderSkillContent(skill, joinedDetail, contentMode)}
+          </Stack>
+        )}
+      </Stack>
+    </Card>
+  )
+}
+
+function renderEditor(skill: SkillSummary, detail: SkillDetail | null, draft: EditDraft): OrcaNode {
+  const issues = analyzeSkillContent(draft.content, { dirName: skill.dirName })
+  const errors = issues.filter((issue) => issue.level === 'error')
+  const warnings = issues.filter((issue) => issue.level === 'warning')
+  const stale = detail !== null && detail.summary.treeHash !== draft.baseTreeHash
+  return (
+    <Stack gap="sm">
+      <Textarea
+        label="SKILL.md 内容（草稿编辑）"
+        rows={16}
+        value={draft.content}
+        onChange={(value) =>
+          update(editDraftAtom, (current) =>
+            current ? { ...current, content: value } : current
+          )
+        }
+      />
+      <Input
+        label="变更说明"
+        placeholder="这次改了什么？随草稿提案保存，发布时写入版本时间线"
+        value={draft.note}
+        onChange={(value) =>
+          update(editDraftAtom, (current) => (current ? { ...current, note: value } : current))
+        }
+      />
+      <Box border radius="sm" padding="sm">
+        <Stack gap="xs">
+          <Text weight="semibold" size="xs">
+            风险检查（实时）
+          </Text>
+          {errors.length === 0 && warnings.length === 0 ? (
+            <Text size="xs" tone="success">
+              风险检查通过：frontmatter、非空内容、破坏性命令检查均未发现问题。
+            </Text>
+          ) : null}
+          {errors.map((issue, index) => (
+            <Callout
+              key={`edit-risk-error-${index}`}
+              tone="danger"
+              icon="error"
+              title="阻止生成草稿/发布"
+            >
+              <Text size="xs">{issue.message}</Text>
+            </Callout>
+          ))}
+          {warnings.map((issue, index) => (
+            <Callout
+              key={`edit-risk-warning-${index}`}
+              tone="warning"
+              icon="warning"
+              title="提示"
+            >
+              <Text size="xs">{issue.message}</Text>
+            </Callout>
+          ))}
+          {stale ? (
+            <Callout tone="warning" icon="warning" title="草稿基准已过期">
+              <Text size="xs">
+                生效目录在编辑期间已变化（SKILL.md 或资源文件被外部修改）；保存草稿会以当前整棵目录为基准并更新草稿提案。
+              </Text>
+            </Callout>
+          ) : null}
+        </Stack>
+      </Box>
+      <Row gap="xs" wrap>
+        <Button size="sm" icon="check" tone="accent" onPress={() => void submitEditProposal()}>
+          保存为待发布草稿
+        </Button>
+        <Button size="sm" variant="ghost" onPress={() => set(editDraftAtom, null)}>
+          取消编辑
+        </Button>
+      </Row>
+      <Text muted size="xs">
+        保存只生成/更新待发布草稿提案（插件存储），不改动生效目录，也不影响运行中或新开的会话；还需在提案卡片或「待发布」中点击「发布提案」并二次确认后才会写入生效目录（仅对新会话生效）。
+      </Text>
+    </Stack>
+  )
+}
+
+function renderSkillContent(
+  skill: SkillSummary,
+  detail: SkillDetail | null,
+  contentMode: string
+): OrcaNode {
+  if (!detail || detail.summary.id !== skill.id) {
+    return (
+      <Text muted size="xs">
+        正在加载 SKILL.md 内容…
+      </Text>
+    )
+  }
+  return (
+    <Stack gap="xs">
+      <Row justify="between" align="center" gap="xs">
+        <Text weight="semibold" size="sm">
+          {skill.enabled ? '当前生效的 SKILL.md 内容（新会话读取）' : '已停用技能的 SKILL.md 内容（不在生效目录）'}
+        </Text>
+        <Row gap="xs">
+          <Button
+            size="xs"
+            variant={contentMode === 'rendered' ? 'solid' : 'ghost'}
+            onPress={() => set(contentModeAtom, 'rendered')}
+          >
+            渲染
+          </Button>
+          <Button
+            size="xs"
+            variant={contentMode === 'source' ? 'solid' : 'ghost'}
+            onPress={() => set(contentModeAtom, 'source')}
+          >
+            源码
+          </Button>
+        </Row>
+      </Row>
+
+      {contentMode === 'rendered' ? (
+        <Markdown content={detail.content} />
+      ) : (
+        <CodeView
+          code={detail.content}
+          language="markdown"
+          label="SKILL.md（当前）"
+          lineNumbers
+          wrap
+          maxHeight="md"
+        />
+      )}
+
+      {detail.pendingChange || detail.pendingResourcesChanged ? (
+        <Callout tone="warning" icon="warning" title="技能目录与最新版本快照不一致">
+          <Stack gap="xs">
+            <Text size="xs">
+              {detail.pendingDiff
+                ? '技能目录的 SKILL.md 与最新快照不同（可能是外部改动）。可到「版本与变更」查看逐文件差异并记录为新版本。'
+                : 'SKILL.md 未变，但资源文件与最新快照不同（可能是外部改动）。可到「版本与变更」查看并记录为新版本。'}
+            </Text>
+            {detail.pendingFileChanges.length > 0
+              ? renderFileChangesList(detail.pendingFileChanges)
+              : null}
+          </Stack>
+        </Callout>
+      ) : null}
+
+      {detail.resources.length > 0 ? (
+        <Collapsible
+          title={`资源文件（${detail.resources.length}）`}
+          description="技能目录内的脚本、参考资料等（不含 SKILL.md，随整目录快照保存）"
+        >
+          <Stack gap="xs">
+            {detail.resources.map((resource) => (
+              <Text key={`res-${resource.path}`} size="xs" muted>
+                {resource.path} · {resource.size} 字节 · {resource.hash.slice(0, 10)}
+                {resource.encoding === 'base64' ? ' · 二进制' : ''}
+              </Text>
+            ))}
+          </Stack>
+        </Collapsible>
+      ) : null}
+    </Stack>
+  )
+}
+
+function renderTrash(state: RefreshResult): OrcaNode {
+  if (state.trash.length === 0) return null
+  return (
+    <Collapsible
+      title={`回收站（${state.trash.length}）`}
+      description="删除的技能已移入各技能根目录下的 .trash，可生成恢复提案并发布后恢复到原位置"
+    >
+      <Stack gap="sm">
+        {state.trash.map((entry: TrashEntry) => (
+          <Box key={`trash-${entry.trashId}`} border radius="sm" padding="sm">
+            <Stack gap="xs">
+              <Row justify="between" align="center" gap="xs" wrap>
+                <Text weight="semibold" size="sm">
+                  {entry.name}
+                </Text>
+                <RelativeTime at={entry.at} format="short" muted />
+              </Row>
+              <Text size="xs" muted>
+                原路径：{entry.originalPath}
+              </Text>
+              <Row gap="xs" wrap>
+                <Button
+                  size="xs"
+                  icon="upload"
+                  variant="outline"
+                  onPress={() =>
+                    void createProposalAction(
+                      { kind: 'restore', trashId: entry.trashId },
+                      { switchTab: true }
+                    )
+                  }
+                >
+                  恢复（生成提案）
+                </Button>
+              </Row>
+            </Stack>
+          </Box>
+        ))}
+      </Stack>
+    </Collapsible>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// 版本与变更 tab
+// ---------------------------------------------------------------------------
+
+function renderHistoryTab(state: RefreshResult): OrcaNode {
+  const historyId = read(historySkillIdAtom)
+  const detail = read(historyDetailAtom)
+  const loading = read(historyLoadingAtom)
+  const options = state.skills.map((skill) => ({
+    value: skill.id,
+    label: `${skill.name}（${sourceLabel(skill)}${skill.enabled ? '' : '，已停用'}）`
+  }))
+
+  return (
+    <Stack gap="md">
+      <Select
+        label="选择技能"
+        placeholder="选择要查看版本历史的技能"
+        value={historyId ?? ''}
+        options={options}
+        onChange={(value) => {
+          set(historySkillIdAtom, value)
+          if (value === '') {
+            set(historyDetailAtom, null)
+            set(historyDiffAtom, null)
+            return
+          }
+          void loadHistoryDetail(value, true)
+        }}
+      />
+
+      {!historyId ? (
+        <EmptyState
+          title="选择技能查看版本历史"
+          description="每个技能在首次扫描时建立整目录基线快照（SKILL.md + 全部资源文件）；之后发布提案、回退、启停/删除/恢复与外部改动都会记录为整目录版本，可查看文件级差异、写变更说明并生成回退提案。"
+          icon="layers"
+        />
+      ) : null}
+
+      {loading ? (
+        <Row gap="xs" align="center">
+          <Spinner label="读取版本历史" />
+          <Text muted size="xs">
+            正在读取版本历史…
+          </Text>
+        </Row>
+      ) : null}
+
+      {historyId && detail && detail.summary.id === historyId
+        ? renderHistoryDetail(state, detail)
+        : null}
+    </Stack>
+  )
+}
+
+function renderHistoryDetail(state: RefreshResult, detail: SkillDetail): OrcaNode {
+  const historyId = detail.summary.id
+  const versions = detail.versions
+  const latest = versions[versions.length - 1]
+  const latestLabel = `v${versions.length}`
+  const activeVersionId = detail.summary.activeVersionId ?? null
+  const activeIndex = versions.findIndex((version) => version.id === activeVersionId)
+  const activeLabel = activeIndex >= 0 ? `v${activeIndex + 1}` : '未记录'
+  const relatedProposals = state.proposals.filter(
+    (proposal) => proposalTargetId(proposal) === historyId
+  )
+  const diffState = read(historyDiffAtom)
+  const baseId = read(historyDiffBaseAtom)
+  const targetId = read(historyDiffTargetAtom)
+  const noteVersionId = read(historyNoteVersionAtom)
+  const noteDraft = read(historyNoteDraftAtom)
+
+  const versionOptions: { value: string; label: string }[] = versions.map((version, index) => ({
+    value: version.id,
+    label: `v${index + 1} · ${versionOriginText(version.origin)}${
+      version.note ? ` · ${truncate(version.note, 18)}` : ''
+    }`
+  }))
+  versionOptions.push({ value: 'current', label: '当前目录内容' })
+
+  const pending = detail.pendingDiff
+
+  return (
+    <Stack gap="md">
+      <Row gap="xs" wrap align="center">
+        <Badge tone="accent">{detail.summary.name}</Badge>
+        <Badge tone="neutral">{sourceLabel(detail.summary)}</Badge>
+        <Badge tone="neutral">{versions.length} 个版本</Badge>
+        <Badge tone={detail.summary.enabled ? 'success' : 'warning'}>
+          {detail.summary.enabled ? `当前生效版本：${activeLabel}` : `已停用 · 当前版本：${activeLabel}`}
+        </Badge>
+        {relatedProposals.length > 0 ? (
+          <Badge tone="warning">{relatedProposals.length} 个待发布提案</Badge>
+        ) : null}
+        {latest ? <Badge tone="neutral">最新哈希 {latest.hash.slice(0, 10)}</Badge> : null}
+      </Row>
+
+      {relatedProposals.length > 0 ? (
+        <Callout tone="accent" icon="info" title="该技能有待发布提案">
+          <Stack gap="xs">
+            <Text size="xs">
+              {relatedProposals.map((proposal) => proposal.preview.title).join('；')}。提案尚未写入生效目录，
+              运行中的旧会话不受影响；请在「待发布」检查差异与风险后发布或丢弃。
+            </Text>
+            <Row gap="xs" wrap>
+              <Button size="xs" icon="upload" variant="outline" onPress={() => set(tabAtom, 'proposals')}>
+                前往待发布
+              </Button>
+            </Row>
+          </Stack>
+        </Callout>
+      ) : null}
+
+      <Box border radius="sm" padding="sm">
+        <Stack gap="xs">
+          <Text weight="semibold" size="sm">
+            与最新快照检测
+          </Text>
+          <Text muted size="xs">
+            对比当前技能目录（SKILL.md 与全部资源文件）与最新版本快照（{latestLabel}，SKILL.md 哈希{' '}
+            {latest?.hash.slice(0, 10) ?? '-'}，目录树哈希 {latest?.treeHash.slice(0, 10) ?? '-'}
+            ）；外部目录改动也会在此显示文件级差异，并可记录为新版本。
+          </Text>
+          <Row gap="xs" wrap>
+            <Button
+              size="xs"
+              icon="search"
+              variant="outline"
+              onPress={() => void runPendingCheck(historyId)}
+            >
+              重新检测与最新快照的差异
+            </Button>
+          </Row>
+          {detail.pendingChange || detail.pendingResourcesChanged ? (
+            <Callout tone="warning" icon="warning" title="检测到未记录的修改">
+              <Stack gap="xs">
+                <Text size="xs">
+                  {detail.pendingDiff
+                    ? `当前 SKILL.md 与最新快照不同${pending ? `（+${pending.adds} / -${pending.dels} 行）` : ''}，共 ${detail.pendingFileChanges.length} 个文件有差异。`
+                    : `SKILL.md 未变，但资源文件与最新快照不同（${detail.pendingFileChanges.length} 个文件变化）。`}
+                </Text>
+                {detail.pendingFileChanges.length > 0
+                  ? renderFileChangesList(detail.pendingFileChanges)
+                  : null}
+                {pending && !pending.identical ? (
+                  <Collapsible title="SKILL.md 行级差异" defaultOpen>
+                    <CodeView
+                      code={pending.unified}
+                      label="当前磁盘内容 vs 最新快照（unified diff）"
+                      wrap
+                      maxHeight="md"
+                    />
+                  </Collapsible>
+                ) : null}
+                <Input
+                  label="记录说明（可选）"
+                  placeholder="例如：记录外部 agent 的修改"
+                  value={read(pendingNoteAtom)}
+                  onChange={(value) => set(pendingNoteAtom, value)}
+                />
+                <Row gap="xs" wrap>
+                  <Button
+                    size="xs"
+                    icon="check"
+                    tone="accent"
+                    onPress={() =>
+                      set(confirmAtom, {
+                        kind: 'record',
+                        skillId: historyId,
+                        note: read(pendingNoteAtom),
+                        label: `记录「${detail.summary.name}」当前目录树为新版本`
+                      })
+                    }
+                  >
+                    记录为新版本
+                  </Button>
+                </Row>
+              </Stack>
+            </Callout>
+          ) : (
+            <Text size="xs" tone="success">
+              磁盘当前目录内容与最新快照一致。
+            </Text>
+          )}
+        </Stack>
+      </Box>
+
+      <Box border radius="sm" padding="sm">
+        <Stack gap="sm">
+          <Text weight="semibold" size="sm">
+            版本对比
+          </Text>
+          <Select
+            label="基准版本（旧）"
+            value={baseId}
+            options={versionOptions}
+            onChange={(value) => set(historyDiffBaseAtom, value)}
+          />
+          <Select
+            label="对比版本（新）"
+            value={targetId}
+            options={versionOptions}
+            onChange={(value) => set(historyDiffTargetAtom, value)}
+          />
+          <Row gap="xs" wrap>
+            <Button
+              size="xs"
+              icon="branch"
+              variant="outline"
+              disabled={baseId === '' || targetId === ''}
+              onPress={() => void runDiff(historyId)}
+            >
+              显示差异
+            </Button>
+            <Text muted size="xs">
+              可选任一历史版本或当前目录内容。
+            </Text>
+          </Row>
+          {diffState && diffState.skillId === historyId ? (
+            renderDiffResult(diffState.response)
+          ) : (
+            <Text muted size="xs">
+              选择两个版本后点击「显示差异」查看文件级增删改与行级差异。
+            </Text>
+          )}
+        </Stack>
+      </Box>
+
+      <Stack gap="xs">
+        <Text weight="semibold" size="sm">
+          版本时间线（最新在前，共 {versions.length} 个）
+        </Text>
+        {[...versions].reverse().map((version, reversedIndex) => {
+          const index = versions.length - 1 - reversedIndex
+          const label = `v${index + 1}`
+          const isLatest = index === versions.length - 1
+          const editingNote = noteVersionId === version.id
+          const matchesCurrent = version.treeHash === detail.summary.treeHash
+          return (
+            <Box key={`ver-${version.id}`} border radius="sm" padding="sm">
+              <Stack gap="xs">
+                <Row justify="between" align="center" gap="xs" wrap>
+                  <Row gap="xs" align="center" wrap>
+                    <Badge tone={isLatest ? 'accent' : 'neutral'}>{label}</Badge>
+                    <Badge tone={originTone(version.origin)}>
+                      {versionOriginText(version.origin)}
+                    </Badge>
+                    {isLatest ? <Badge tone="success">最新</Badge> : null}
+                    {version.id === activeVersionId ? (
+                      <Badge tone="success">当前生效</Badge>
+                    ) : null}
+                    <RelativeTime at={version.at} format="long" muted />
+                  </Row>
+                  <Text size="xs" muted>
+                    {version.hash.slice(0, 10)} · {version.fileCount} 个文件
+                  </Text>
+                </Row>
+                <Text size="sm" weight="medium">
+                  {version.note || '（无变更说明）'}
+                </Text>
+                <Text size="xs" muted>
+                  记录时间：{formatTime(version.at)} · SKILL.md {version.size} 字节 · 目录树{' '}
+                  {version.treeHash.slice(0, 10)}
+                </Text>
+
+                {editingNote ? (
+                  <Stack gap="xs">
+                    <Input
+                      label="变更说明"
+                      placeholder="为这个版本写说明"
+                      value={noteDraft}
+                      onChange={(value) => set(historyNoteDraftAtom, value)}
+                    />
+                    <Row gap="xs" wrap>
+                      <Button
+                        size="xs"
+                        tone="accent"
+                        icon="check"
+                        onPress={() =>
+                          set(confirmAtom, {
+                            kind: 'annotate',
+                            skillId: historyId,
+                            versionId: version.id,
+                            note: read(historyNoteDraftAtom),
+                            label: `更新 ${label} 的变更说明`
+                          })
+                        }
+                      >
+                        保存说明
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onPress={() => set(historyNoteVersionAtom, null)}
+                      >
+                        取消
+                      </Button>
+                    </Row>
+                  </Stack>
+                ) : (
+                  <Row gap="xs" wrap>
+                    <Button
+                      size="xs"
+                      icon="edit"
+                      variant="outline"
+                      onPress={() => {
+                        set(historyNoteVersionAtom, version.id)
+                        set(historyNoteDraftAtom, version.note)
+                      }}
+                    >
+                      写变更说明
+                    </Button>
+                    <Button
+                      size="xs"
+                      icon="refresh"
+                      variant="outline"
+                      tone="warning"
+                      disabled={matchesCurrent}
+                      onPress={() =>
+                        void createProposalAction(
+                          { kind: 'rollback', skillId: historyId, versionId: version.id },
+                          { switchTab: true }
+                        )
+                      }
+                    >
+                      回退到此版本（生成提案）
+                    </Button>
+                  </Row>
+                )}
+              </Stack>
+            </Box>
+          )
+        })}
+      </Stack>
+    </Stack>
+  )
+}
+
 function renderDiffResult(response: DiffResponse): OrcaNode {
   const fileChanges = response.fileChanges ?? []
   const stats = fileChangeStats(fileChanges)
@@ -2149,7 +2184,7 @@ function renderSharingTab(state: RefreshResult): OrcaNode {
   const mode = read(shareModeAtom)
   const skillOptions = state.skills.map((skill) => ({
     value: skill.id,
-    label: `${skill.name}（${sourceLabel(skill)}）`
+    label: `${skill.name}（${sourceLabel(skill)}${skill.enabled ? '' : '，已停用'}）`
   }))
   const botOptions = state.bots.map((bot) => ({ value: bot.id, label: `${bot.name}（${bot.id}）` }))
   const source = state.skills.find((skill) => skill.id === sourceId)
@@ -2159,14 +2194,14 @@ function renderSharingTab(state: RefreshResult): OrcaNode {
     <Stack gap="md">
       <Callout tone="accent" icon="info" title="共享判定规则">
         <Text size="xs">
-          同名技能（frontmatter name 或目录名相同）出现在不同 bot 或全局目录时列为一组。「内容一致」表示各组 SKILL.md 哈希相同，否则为「内容漂移」。软链接会标注指向；指向同一真实目录的成员会标明同路径。全局技能可被复制或软链接给任意 bot。
+          同名技能（frontmatter name 或目录名相同）出现在不同 bot 或全局目录时列为一组。「内容一致」表示各组 SKILL.md 哈希相同，否则为「内容漂移」。软链接会标注指向；指向同一真实目录的成员会标明同路径。共享操作会先生成待发布提案（含文件级预览与风险检查），确认发布后才写入目标 bot 的生效目录，仅对新会话生效。
         </Text>
       </Callout>
 
       {state.sharing.length === 0 ? (
         <EmptyState
           title="未发现跨 bot 的同名共享技能"
-          description="可以在下方把某个技能以软链接或复制方式共享给其他 bot；共享后这里会显示一致 / 漂移关系。"
+          description="可以在下方生成共享提案（软链接或复制），发布后这里会显示一致 / 漂移关系。"
           icon="link"
         />
       ) : (
@@ -2180,7 +2215,7 @@ function renderSharingTab(state: RefreshResult): OrcaNode {
 
       <Card
         title="共享技能给其他 bot"
-        description="源技能会被复制或软链接到目标 bot 的 skills 目录；目标已存在同名技能时会拒绝，不会覆盖。"
+        description="先生成待发布提案；确认发布后才会复制或软链接到目标 bot 的 skills 目录（仅对新会话生效）。目标已存在同名技能时会拒绝，不会覆盖。"
       >
         <Stack gap="sm">
           <Select
@@ -2211,7 +2246,7 @@ function renderSharingTab(state: RefreshResult): OrcaNode {
                 value: 'copy',
                 label: '复制并记录来源（独立副本）',
                 description:
-                  '复制技能目录文件到目标 bot，并在插件中记录来源、时间与来源哈希；之后副本被修改会在共享分组中显示为「内容漂移」。'
+                  '复制技能目录全部文件到目标 bot，并在插件中记录来源、时间与来源哈希；之后副本被修改会在共享分组中显示为「内容漂移」。'
               }
             ]}
             onChange={(value) => set(shareModeAtom, value === 'copy' ? 'copy' : 'symlink')}
@@ -2232,22 +2267,21 @@ function renderSharingTab(state: RefreshResult): OrcaNode {
                   set(errorAtom, '请选择源技能和目标 bot。')
                   return
                 }
-                set(errorAtom, null)
-                set(confirmAtom, {
-                  kind: 'share',
-                  sourceId: pickedSource.id,
-                  targetBotId: pickedBot.id,
-                  mode: currentMode,
-                  label: `将「${pickedSource.name}」（${sourceLabel(pickedSource)}）${
-                    currentMode === 'symlink' ? '软链接' : '复制'
-                  }到 bot「${pickedBot.name}」`
-                })
+                void createProposalAction(
+                  {
+                    kind: 'share',
+                    sourceId: pickedSource.id,
+                    targetBotId: pickedBot.id,
+                    mode: currentMode
+                  },
+                  { switchTab: true }
+                )
               }}
             >
-              准备共享
+              生成共享提案
             </Button>
             <Text muted size="xs">
-              共享操作会先弹出二次确认再执行，并记录来源。
+              生成后到「待发布」检查预览与差异，再确认发布。
             </Text>
           </Row>
         </Stack>
@@ -2288,7 +2322,7 @@ function renderSharingGroup(group: SharingGroup, state: RefreshResult): OrcaNode
                 {member.samePathAs ? (
                   <Badge tone="accent">与 {nameOf(member.samePathAs)} 同路径</Badge>
                 ) : null}
-                {!member.enabled ? <Badge tone="warning">已禁用</Badge> : null}
+                {!member.enabled ? <Badge tone="warning">已停用</Badge> : null}
                 <Text size="xs" muted>
                   {member.hash.slice(0, 10)}
                 </Text>
@@ -2324,7 +2358,8 @@ function renderGraphTab(state: RefreshResult): OrcaNode {
     filterValue === 'shared-name'
       ? filterValue
       : 'all'
-  const relations = filter === 'all' ? state.relations : state.relations.filter((r) => r.type === filter)
+  const relations =
+    filter === 'all' ? state.relations : state.relations.filter((r) => r.type === filter)
   const nameOf = namesOf(state)
 
   const connectedIds = new Set<string>()
@@ -2362,7 +2397,7 @@ function renderGraphTab(state: RefreshResult): OrcaNode {
     }
     return {
       value: skill.id,
-      label: `${nodeShortName(skill)} · ${degree.size} 条关系`
+      label: `${nodeShortName(skill)}${skill.enabled ? '' : '（已停用）'} · ${degree.size} 条关系`
     }
   })
 
@@ -2376,7 +2411,8 @@ function renderGraphTab(state: RefreshResult): OrcaNode {
   if (selectedId) {
     for (const type of RELATION_TYPE_ORDER) {
       const matches = relations.filter(
-        (relation) => relation.type === type && (relation.a === selectedId || relation.b === selectedId)
+        (relation) =>
+          relation.type === type && (relation.a === selectedId || relation.b === selectedId)
       )
       if (matches.length === 0) continue
       groupItems.push({
@@ -2400,7 +2436,9 @@ function renderGraphTab(state: RefreshResult): OrcaNode {
     ? [
         {
           key: rootKey,
-          label: `${nodeShortName(selectedSkill ?? { name: nameOf(selectedId), source: 'global' })}（当前节点）`,
+          label: `${nodeShortName(
+            selectedSkill ?? { name: nameOf(selectedId), source: 'global' }
+          )}（当前节点）`,
           description: `${selectedSkill ? sourceLabel(selectedSkill) : ''} · ${selectedRelationList.length} 条关系 · 点击分支中的节点可切换并高亮其邻居`,
           icon: 'star' as IconName,
           children: groupItems
@@ -2408,7 +2446,9 @@ function renderGraphTab(state: RefreshResult): OrcaNode {
       ]
     : []
   const expandedState = read(graphExpandedAtom)
-  const defaultExpanded = [rootKey, ...groupItems.map((item) => item.key)].filter((key) => key !== '')
+  const defaultExpanded = [rootKey, ...groupItems.map((item) => item.key)].filter(
+    (key) => key !== ''
+  )
   const expandedKeys = expandedState.root === rootKey ? expandedState.keys : defaultExpanded
 
   return (
@@ -2505,7 +2545,8 @@ function renderGraphTab(state: RefreshResult): OrcaNode {
             </Text>
             <Text muted size="xs">
               点击行标题或列号选择节点并高亮其邻居；点击有关系的格子查看该对节点的来源说明。符号：提=提及/引用，资=共享资源，共=同
-              bot 共现，名=同名共享。列号对应：{matrixNodes.map((skill, index) => `#${index + 1} ${skill.name}`).join('；')}。
+              bot 共现，名=同名共享。列号对应：
+              {matrixNodes.map((skill, index) => `#${index + 1} ${skill.name}`).join('；')}。
             </Text>
             <Box direction="column" gap="none" scroll="x">
               <Box direction="row" gap="none" align="center">
@@ -2561,7 +2602,9 @@ function renderGraphTab(state: RefreshResult): OrcaNode {
                       )
                     }
                     const cellRelations = pairIndex.get(localPairKey(row.id, col.id)) ?? []
-                    const symbols = cellRelations.map((relation) => RELATION_META[relation.type].symbol).join('')
+                    const symbols = cellRelations
+                      .map((relation) => RELATION_META[relation.type].symbol)
+                      .join('')
                     if (symbols === '') {
                       return (
                         <Box key={`cell-${row.id}-${col.id}`} width={30} align="center">
@@ -2676,7 +2719,7 @@ function renderGraphTab(state: RefreshResult): OrcaNode {
               </Badge>
               <Badge tone="neutral">{selectedRelationList.length} 条关系</Badge>
               {selectedSkill.isSymlink ? <Badge tone="accent">软链接</Badge> : null}
-              {!selectedSkill.enabled ? <Badge tone="warning">已禁用</Badge> : null}
+              {!selectedSkill.enabled ? <Badge tone="warning">已停用</Badge> : null}
               {selectedSkill.provenance ? (
                 <Badge tone="neutral">
                   {selectedSkill.provenance.mode === 'symlink' ? '软链接共享' : '复制共享'}

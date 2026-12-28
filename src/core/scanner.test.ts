@@ -148,6 +148,62 @@ test('builds a whole-directory manifest with content hashes, encodings and tree 
   }
 })
 
+test('scans sibling skills-disabled directories and legacy SKILL.md.disabled skills', () => {
+  const ws = createTempWorkspace()
+  try {
+    const botSkills = ws.addBot('bot-3', '开发主管')
+    ws.addSkill({ scope: 'global' }, 'active-skill', { name: 'active-skill' })
+    const parked = ws.addSkill({ scope: 'global' }, 'parked-skill', { name: 'parked-skill' })
+    const parkedDisabledRoot = `${ws.globalSkillsDir}-disabled`
+    fs.mkdirSync(parkedDisabledRoot, { recursive: true })
+    fs.renameSync(parked, path.join(parkedDisabledRoot, 'parked-skill'))
+    ws.addSkill({ scope: 'global' }, 'legacy-skill', { name: 'legacy-skill', disabled: true })
+    ws.addSkill({ scope: 'bot', botId: 'bot-3' }, 'bot-active', { name: 'bot-active' })
+    const botParked = ws.addSkill({ scope: 'bot', botId: 'bot-3' }, 'bot-parked', { name: 'bot-parked' })
+    const botDisabledRoot = `${botSkills}-disabled`
+    fs.mkdirSync(botDisabledRoot, { recursive: true })
+    fs.renameSync(botParked, path.join(botDisabledRoot, 'bot-parked'))
+
+    // A duplicate id in the disabled root is skipped (active entry wins) with a warning.
+    ws.addSkill({ scope: 'global' }, 'dup', { name: 'dup', body: 'active copy\n' })
+    const disabledDup = path.join(parkedDisabledRoot, 'dup')
+    fs.mkdirSync(disabledDup, { recursive: true })
+    fs.writeFileSync(path.join(disabledDup, 'SKILL.md'), '---\nname: dup\n---\n\ndisabled copy\n', 'utf8')
+
+    const scan = scanSkills(ws)
+    const byId = new Map(scan.skills.map((skill) => [skill.id, skill]))
+
+    const active = byId.get('global/active-skill')
+    assert.equal(active?.enabled, true)
+    assert.equal(active?.disabledLocation, undefined)
+
+    const parkedSkill = byId.get('global/parked-skill')
+    assert.ok(parkedSkill)
+    assert.equal(parkedSkill.enabled, false)
+    assert.equal(parkedSkill.disabledLocation, 'disabled-dir')
+    assert.equal(parkedSkill.dirPath, path.join(parkedDisabledRoot, 'parked-skill'))
+    assert.match(parkedSkill.filePath, /SKILL\.md$/)
+    assert.equal(parkedSkill.files.length, 1)
+
+    const legacy = byId.get('global/legacy-skill')
+    assert.equal(legacy?.enabled, false)
+    assert.equal(legacy?.disabledLocation, 'legacy-file')
+    assert.match(legacy?.filePath ?? '', /SKILL\.md\.disabled$/)
+
+    assert.equal(byId.get('bot/bot-3/bot-parked')?.enabled, false)
+    assert.equal(byId.get('bot/bot-3/bot-parked')?.disabledLocation, 'disabled-dir')
+    assert.equal(byId.get('bot/bot-3/bot-parked')?.botName, '开发主管')
+    assert.equal(byId.get('bot/bot-3/bot-active')?.enabled, true)
+
+    const dup = byId.get('global/dup')
+    assert.equal(dup?.enabled, true)
+    assert.equal(dup?.dirPath, path.join(ws.globalSkillsDir, 'dup'))
+    assert.ok(scan.warnings.some((warning) => warning.includes('跳过重复技能 global/dup')))
+  } finally {
+    ws.cleanup()
+  }
+})
+
 test('missing roots return an empty scan without throwing', () => {
   const scan = scanSkills({
     botsDir: 'Z:/definitely-missing-bots-dir',
