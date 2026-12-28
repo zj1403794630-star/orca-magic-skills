@@ -1270,6 +1270,124 @@ test('graph tab highlights neighbors, shows edge sources and recenters on a clic
   await view.unmount()
 })
 
+test('source filter and search clear a selection that falls outside the visible list', async () => {
+  const { view } = await mountPanel()
+
+  assert.ok(view.find({ text: /技能详情：thcli-overview/ }))
+
+  // Switching the source filter hides the selected global skill; its detail must not stay visible.
+  await view.select({ label: '来源筛选' }, 'bot:bot-1')
+  await view.settled()
+  assert.equal(view.find({ text: /技能详情：thcli-overview/ }), null)
+  assert.ok(view.find({ text: /从上方选择技能查看详情/ }))
+  assert.equal(view.findAll({ type: 'ListItem' }).length, 3)
+
+  // Selecting a visible bot skill shows its detail, then switching back to global clears it.
+  await view.press({ type: 'ListItem', label: 'local-a' })
+  await view.settled()
+  assert.ok(view.find({ text: /技能详情：local-a/ }))
+  await view.select({ label: '来源筛选' }, 'global')
+  await view.settled()
+  assert.equal(view.find({ text: /技能详情：local-a/ }), null)
+  assert.ok(view.find({ text: /从上方选择技能查看详情/ }))
+
+  // Search hiding the selected skill clears the selection, and clearing the search does not revive it.
+  await view.press({ type: 'ListItem', label: 'thcli-overview' })
+  await view.settled()
+  assert.ok(view.find({ text: /技能详情：thcli-overview/ }))
+  await view.type({ label: '搜索技能' }, 'shared')
+  await view.settled()
+  assert.equal(view.find({ text: /技能详情：thcli-overview/ }), null)
+  assert.ok(view.find({ text: /从上方选择技能查看详情/ }))
+  await view.type({ label: '搜索技能' }, '', { replace: true })
+  await view.settled()
+  assert.equal(view.find({ text: /技能详情：thcli-overview/ }), null)
+  assert.ok(view.find({ text: /从上方选择技能查看详情/ }))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('disabled skill selection, close button and refresh respect the visible filter', async () => {
+  const { view, backend } = await mountPanel()
+
+  await view.press({ text: '关闭详情' })
+  assert.equal(view.find({ text: /技能详情：/ }), null)
+  assert.ok(view.find({ text: /从上方选择技能查看详情/ }))
+
+  // Viewing a disabled skill from the disabled area still shows detail while it matches the filter.
+  await view.press(view.findAll({ text: '查看' })[0])
+  await view.settled()
+  assert.ok(view.find({ text: /技能详情：old-skill/ }))
+  await view.select({ label: '来源筛选' }, 'bot:bot-1')
+  await view.settled()
+  assert.equal(view.find({ text: /技能详情：old-skill/ }), null)
+  assert.ok(view.find({ text: /从上方选择技能查看详情/ }))
+
+  // A matching disabled skill can be viewed; searching it out clears the selection.
+  await view.select({ label: '来源筛选' }, 'global')
+  await view.settled()
+  await view.press(view.findAll({ text: '查看' })[0])
+  await view.settled()
+  assert.ok(view.find({ text: /技能详情：old-skill/ }))
+  await view.type({ label: '搜索技能' }, 'thcli')
+  await view.settled()
+  assert.equal(view.find({ text: /技能详情：old-skill/ }), null)
+  assert.ok(view.find({ text: /从上方选择技能查看详情/ }))
+
+  // A refresh that makes the selected skill stop matching the search also clears it.
+  await view.type({ label: '搜索技能' }, '总览', { replace: true })
+  await view.settled()
+  await view.press({ type: 'ListItem', label: 'thcli-overview' })
+  await view.settled()
+  assert.ok(view.find({ text: /技能详情：thcli-overview/ }))
+  const target = backend.skillList.find((skill) => skill.id === 'global/thcli-overview')
+  assert.ok(target)
+  target.description = '描述已变化'
+  await view.press({ label: '刷新扫描' })
+  await view.settled()
+  assert.equal(view.find({ text: /技能详情：thcli-overview/ }), null)
+  assert.ok(view.find({ text: /从上方选择技能查看详情/ }))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('graph handoff to the skills tab never shows a skill hidden by the current filter', async () => {
+  const { view } = await mountPanel()
+
+  await view.select({ label: '来源筛选' }, 'global')
+  await view.settled()
+  await view.select({ type: 'Tabs' }, 'graph')
+  await view.settled()
+
+  // Hidden node: the handoff clears the selection and shows the placeholder.
+  await view.select({ label: '当前节点' }, 'bot/bot-1/local-a')
+  await view.settled()
+  assert.ok(view.find({ text: /local-a@开发主管（当前节点）/ }))
+  await view.press({ text: '在技能列表中查看' })
+  await view.settled()
+  assert.equal(view.find({ text: /技能详情：local-a/ }), null)
+  assert.ok(view.find({ text: /从上方选择技能查看详情/ }))
+  await view.select({ label: '来源筛选' }, 'all')
+  await view.settled()
+  assert.equal(view.find({ text: /技能详情：local-a/ }), null)
+
+  // Visible node: the handoff still selects and shows it normally.
+  await view.select({ label: '来源筛选' }, 'global')
+  await view.settled()
+  await view.select({ type: 'Tabs' }, 'graph')
+  await view.settled()
+  await view.select({ label: '当前节点' }, 'global/thcli-shared')
+  await view.settled()
+  await view.press({ text: '在技能列表中查看' })
+  await view.settled()
+  assert.ok(view.find({ text: /技能详情：thcli-shared/ }))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
 test('refresh failure stops auto retries, shows an error with a manual retry button, and recovers', async () => {
   const backend = createBackend()
   let fail = true

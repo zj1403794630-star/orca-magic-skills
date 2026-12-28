@@ -446,21 +446,19 @@ async function doRefreshAll(options?: {
     set(errorAtom, null)
     set(initialLoadingAtom, false)
 
+    const filter = read(skillFilterAtom)
+    const search = read(skillSearchAtom)
     const selected = read(selectedSkillIdAtom)
     if (selected) {
-      if (result.skills.some((skill) => skill.id === selected)) void loadDetail(selected, true)
-      else {
-        set(selectedSkillIdAtom, null)
-        set(detailAtom, null)
-        set(editDraftAtom, null)
-        set(skillContentAtom, null)
-        set(skillResourcesAtom, null)
-        set(pendingDiffPageAtom, null)
-      }
+      if (skillVisibleInState(result, selected, filter, search)) void loadDetail(selected, true)
+      else clearSkillSelection()
     } else if (previous === null && result.skills.length > 0) {
-      const first = result.skills.find((skill) => skill.enabled) ?? result.skills[0]
-      set(selectedSkillIdAtom, first.id)
-      void loadDetail(first.id)
+      const visibleSkills = result.skills.filter((skill) => skillMatchesFilters(skill, filter, search))
+      const first = visibleSkills.find((skill) => skill.enabled) ?? visibleSkills[0]
+      if (first) {
+        set(selectedSkillIdAtom, first.id)
+        void loadDetail(first.id)
+      }
     }
 
     const historyId = read(historySkillIdAtom)
@@ -752,6 +750,47 @@ async function createProposalAction(
   })
   if (ok && options?.switchTab) set(tabAtom, 'proposals')
   return ok
+}
+
+function skillMatchesFilters(skill: SkillSummary, filter: string, search: string): boolean {
+  if (filter === 'global' && skill.source !== 'global') return false
+  if (filter.startsWith('bot:') && skill.botId !== filter.slice(4)) return false
+  const query = search.trim().toLowerCase()
+  if (query !== '') {
+    const haystack = `${skill.name} ${skill.dirName} ${skill.description} ${skill.botName ?? ''} ${skill.botId ?? ''}`.toLowerCase()
+    if (!haystack.includes(query)) return false
+  }
+  return true
+}
+
+function skillVisibleInState(
+  state: RefreshResult | null,
+  id: string,
+  filter: string,
+  search: string
+): boolean {
+  const skill = state?.skills.find((item) => item.id === id)
+  return Boolean(skill && skillMatchesFilters(skill, filter, search))
+}
+
+function clearSkillSelection(): void {
+  set(selectedSkillIdAtom, null)
+  set(detailAtom, null)
+  set(detailLoadingAtom, false)
+  set(editDraftAtom, null)
+  set(skillContentAtom, null)
+  set(skillResourcesAtom, null)
+  set(pendingDiffPageAtom, null)
+}
+
+function reconcileSkillSelection(
+  state: RefreshResult | null = read(stateAtom),
+  filter: string = read(skillFilterAtom),
+  search: string = read(skillSearchAtom)
+): void {
+  const selected = read(selectedSkillIdAtom)
+  if (!selected) return
+  if (!skillVisibleInState(state, selected, filter, search)) clearSkillSelection()
 }
 
 function selectSkill(id: string): void {
@@ -1140,7 +1179,14 @@ export default function Panel() {
       {confirm ? renderConfirm(confirm) : null}
 
       {state ? (
-        <Tabs label="功能导航" value={tab} onChange={(value) => set(tabAtom, value)}>
+        <Tabs
+          label="功能导航"
+          value={tab}
+          onChange={(value) => {
+            set(tabAtom, value)
+            reconcileSkillSelection(state)
+          }}
+        >
           <Tab value="skills" label="技能" icon="puzzle">
             {tab === 'skills' ? renderSkillsTab(state) : null}
           </Tab>
@@ -1497,7 +1543,7 @@ function renderSkillsTab(state: RefreshResult): OrcaNode {
   const selectedId = read(selectedSkillIdAtom)
   const detail = read(detailAtom)
   const filter = read(skillFilterAtom)
-  const query = read(skillSearchAtom).trim().toLowerCase()
+  const search = read(skillSearchAtom)
   const createOpen = read(createOpenAtom)
 
   const options = [
@@ -1506,19 +1552,16 @@ function renderSkillsTab(state: RefreshResult): OrcaNode {
     ...state.bots.map((bot) => ({ value: `bot:${bot.id}`, label: `Bot：${bot.name}（${bot.id}）` }))
   ]
 
-  const matches = (skill: SkillSummary): boolean => {
-    if (filter === 'global' && skill.source !== 'global') return false
-    if (filter.startsWith('bot:') && skill.botId !== filter.slice(4)) return false
-    if (query !== '') {
-      const haystack = `${skill.name} ${skill.dirName} ${skill.description} ${skill.botName ?? ''} ${skill.botId ?? ''}`.toLowerCase()
-      if (!haystack.includes(query)) return false
-    }
-    return true
-  }
   const activeSkills = state.skills.filter((skill) => skill.enabled)
   const disabledSkills = state.skills.filter((skill) => !skill.enabled)
-  const filteredActive = activeSkills.filter(matches)
-  const filteredDisabled = disabledSkills.filter(matches)
+  const filteredActive = activeSkills.filter((skill) => skillMatchesFilters(skill, filter, search))
+  const filteredDisabled = disabledSkills.filter((skill) => skillMatchesFilters(skill, filter, search))
+  const visibleSelectedId =
+    selectedId &&
+    (filteredActive.some((skill) => skill.id === selectedId) ||
+      filteredDisabled.some((skill) => skill.id === selectedId))
+      ? selectedId
+      : null
 
   return (
     <Stack gap="md">
@@ -1528,15 +1571,21 @@ function renderSkillsTab(state: RefreshResult): OrcaNode {
           labelHidden
           placeholder="按名称、描述或 bot 搜索"
           type="search"
-          value={read(skillSearchAtom)}
-          onChange={(value) => set(skillSearchAtom, value)}
+          value={search}
+          onChange={(value) => {
+            set(skillSearchAtom, value)
+            reconcileSkillSelection(state, read(skillFilterAtom), value)
+          }}
         />
         <Select
           label="来源筛选"
           labelHidden
           value={filter}
           options={options}
-          onChange={(value) => set(skillFilterAtom, value)}
+          onChange={(value) => {
+            set(skillFilterAtom, value)
+            reconcileSkillSelection(state, value, read(skillSearchAtom))
+          }}
         />
       </Row>
 
@@ -1601,12 +1650,13 @@ function renderSkillsTab(state: RefreshResult): OrcaNode {
         </List>
       )}
 
-      {selectedId ? (
-        renderSkillDetail(state, detail)
+      {visibleSelectedId ? (
+        renderSkillDetail(state, detail, visibleSelectedId)
       ) : (
         <Callout tone="neutral" icon="info" title="查看技能">
           <Text size="sm">
-            点击上方技能可查看整目录版本状态、待发布提案与 SKILL.md 内容。编辑、停用、删除等操作都先生成待发布提案，确认发布后才写入生效目录。
+            从上方选择技能查看详情，包括整目录版本状态、待发布提案与 SKILL.md
+            内容。编辑、停用、删除等操作都先生成待发布提案，确认发布后才写入生效目录。
           </Text>
         </Callout>
       )}
@@ -1804,8 +1854,11 @@ function renderCreateForm(state: RefreshResult): OrcaNode {
   )
 }
 
-function renderSkillDetail(state: RefreshResult, detail: SkillDetail | null): OrcaNode {
-  const selectedId = read(selectedSkillIdAtom)
+function renderSkillDetail(
+  state: RefreshResult,
+  detail: SkillDetail | null,
+  selectedId: string
+): OrcaNode {
   const loading = read(detailLoadingAtom)
   const draft = read(editDraftAtom)
   const contentMode = read(contentModeAtom)
@@ -1825,25 +1878,30 @@ function renderSkillDetail(state: RefreshResult, detail: SkillDetail | null): Or
   return (
     <Card title={`技能详情：${skill.name}`} description={skill.description || '（无描述）'}>
       <Stack gap="sm">
-        <Row gap="xs" wrap>
-          <Badge tone={skill.source === 'global' ? 'accent' : 'neutral'}>{sourceLabel(skill)}</Badge>
-          <Badge tone={skill.enabled ? 'success' : 'warning'}>
-            {skill.enabled ? '已启用' : '已停用'}
-          </Badge>
-          {!skill.enabled ? (
-            <Badge tone="neutral">{disabledLocationLabel(skill.disabledLocation)}</Badge>
-          ) : null}
-          {skill.isSymlink ? <Badge tone="accent">软链接</Badge> : null}
-          {skill.fileIsSymlink ? <Badge tone="accent">SKILL.md 为软链接</Badge> : null}
-          <Badge tone="neutral">{skill.versionCount} 个版本</Badge>
-          {relatedProposals.length > 0 ? (
-            <Badge tone="warning">{relatedProposals.length} 个待发布提案</Badge>
-          ) : null}
-          {skill.provenance ? (
-            <Badge tone="neutral">
-              {skill.provenance.mode === 'symlink' ? '软链接共享' : '复制共享'}
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Row gap="xs" wrap>
+            <Badge tone={skill.source === 'global' ? 'accent' : 'neutral'}>{sourceLabel(skill)}</Badge>
+            <Badge tone={skill.enabled ? 'success' : 'warning'}>
+              {skill.enabled ? '已启用' : '已停用'}
             </Badge>
-          ) : null}
+            {!skill.enabled ? (
+              <Badge tone="neutral">{disabledLocationLabel(skill.disabledLocation)}</Badge>
+            ) : null}
+            {skill.isSymlink ? <Badge tone="accent">软链接</Badge> : null}
+            {skill.fileIsSymlink ? <Badge tone="accent">SKILL.md 为软链接</Badge> : null}
+            <Badge tone="neutral">{skill.versionCount} 个版本</Badge>
+            {relatedProposals.length > 0 ? (
+              <Badge tone="warning">{relatedProposals.length} 个待发布提案</Badge>
+            ) : null}
+            {skill.provenance ? (
+              <Badge tone="neutral">
+                {skill.provenance.mode === 'symlink' ? '软链接共享' : '复制共享'}
+              </Badge>
+            ) : null}
+          </Row>
+          <Button size="xs" icon="close" variant="ghost" onPress={clearSkillSelection}>
+            关闭详情
+          </Button>
         </Row>
 
         <Box border radius="sm" padding="sm" background="muted">
@@ -3233,7 +3291,18 @@ function renderGraphTab(state: RefreshResult): OrcaNode {
                 icon="puzzle"
                 variant="ghost"
                 onPress={() => {
-                  selectSkill(selectedSkill.id)
+                  if (
+                    skillVisibleInState(
+                      state,
+                      selectedSkill.id,
+                      read(skillFilterAtom),
+                      read(skillSearchAtom)
+                    )
+                  ) {
+                    selectSkill(selectedSkill.id)
+                  } else {
+                    clearSkillSelection()
+                  }
                   set(tabAtom, 'skills')
                 }}
               >
