@@ -5,7 +5,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { defineCheck } from 'orca/testing'
-import { serializeSkillFile } from './core/text'
+import { serializeSkillFile, sha256Text } from './core/text'
 
 const fixtureRoot = path.join(os.tmpdir(), 'orca-skill-panel-check-fixture')
 
@@ -109,11 +109,44 @@ const special = resetFixture('special')
   )
 }
 
-function rootsStorage(current: { botsDir: string; globalSkillsDir: string }) {
-  return { 'sp.config': { botsDir: current.botsDir, globalSkillsDir: current.globalSkillsDir } }
+// Scenario 3: an unpublished draft stored in plugin storage (active directory keeps the old text).
+const drafted = resetFixture('drafted')
+const draftedStorage: Record<string, unknown> = {}
+{
+  writeBots(drafted.botsDir)
+  const activeContent = serializeSkillFile({
+    name: 'draft-demo',
+    description: '带草稿的技能',
+    body: '# draft-demo\n\n当前生效版本的内容。\n'
+  })
+  const dir = path.join(drafted.globalSkillsDir, 'draft-demo')
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, 'SKILL.md'), activeContent, 'utf8')
+  const draftContent = serializeSkillFile({
+    name: 'draft-demo',
+    description: '带草稿的技能（草稿修订）',
+    body: '# draft-demo\n\n这是尚未发布的草稿内容。\n'
+  })
+  draftedStorage['sp.draft.global%2Fdraft-demo'] = {
+    content: draftContent,
+    note: '草稿示例：补充说明',
+    baseHash: sha256Text(activeContent),
+    updatedAt: 1_700_000_500_000
+  }
+}
+
+function rootsStorage(
+  current: { botsDir: string; globalSkillsDir: string },
+  extra: Record<string, unknown> = {}
+) {
+  return {
+    'sp.config': { botsDir: current.botsDir, globalSkillsDir: current.globalSkillsDir },
+    ...extra
+  }
 }
 
 export default defineCheck({
   fresh: { storage: rootsStorage(fresh) },
-  disabledAndLinked: { storage: rootsStorage(special) }
+  disabledAndLinked: { storage: rootsStorage(special) },
+  draftPending: { storage: rootsStorage(drafted, draftedStorage) }
 })

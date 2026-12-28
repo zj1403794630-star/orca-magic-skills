@@ -1,10 +1,12 @@
 import { assert, test } from 'orca/testing'
+import type { StoredDraft } from '../types'
 import { MemoryStore } from '../test-fixtures'
 import {
   annotateVersion,
   appendVersion,
+  commitPublish,
   commitRollback,
-  commitSave,
+  findActiveVersionId,
   getVersionContent,
   loadStoredVersions,
   recordCurrentVersion,
@@ -63,7 +65,7 @@ test('syncHistory creates a baseline, then detects external content and resource
   assert.equal(resourceOnly.versions.length, 3)
 })
 
-test('commitSave rejects a stale base hash and unchanged content without writing', async () => {
+test('commitPublish rejects stale drafts, risky content and unchanged content without writing', async () => {
   const store = new MemoryStore()
   await appendVersion(store, 'global/demo', {
     content: V1,
@@ -72,44 +74,86 @@ test('commitSave rejects a stale base hash and unchanged content without writing
     note: '基线',
     at: 1000
   })
+  const validV2 = '---\nname: demo\ndescription: 演示\n---\n\n# demo\n\n安全的新内容\n'
   let writes = 0
   const write = (content: string) => {
     writes++
-    assert.equal(content, V2)
+    assert.equal(content, validV2)
   }
+  const draft = (overrides: Partial<StoredDraft> = {}): StoredDraft => ({
+    content: validV2,
+    note: '发布说明',
+    baseHash: sha256Text(V1),
+    updatedAt: 1500,
+    ...overrides
+  })
+  const codeOf = (error: unknown) => (error as { code?: string }).code
 
+  // Active file changed after the draft was based on it.
   await assert.rejects(
-    commitSave({
+    commitPublish({
       store,
       skillId: 'global/demo',
-      baseHash: sha256Text(V3),
-      currentDiskContent: V2,
-      currentDiskResources: [],
-      newContent: V3,
-      note: 'stale',
-      at: 2000,
-      write
-    }),
-    (error: unknown) => (error as { code?: string }).code === 'conflict'
-  )
-  await assert.rejects(
-    commitSave({
-      store,
-      skillId: 'global/demo',
-      baseHash: sha256Text(V1),
+      dirName: 'demo',
+      draft: draft({ baseHash: sha256Text(V3) }),
       currentDiskContent: V1,
       currentDiskResources: [],
-      newContent: V1,
-      note: 'same',
+      note: '',
       at: 2000,
       write
     }),
-    (error: unknown) => (error as { code?: string }).code === 'invalid_params'
+    (error: unknown) => codeOf(error) === 'conflict'
+  )
+  // Destructive content is blocked even if it somehow reached the draft store.
+  await assert.rejects(
+    commitPublish({
+      store,
+      skillId: 'global/demo',
+      dirName: 'demo',
+      draft: draft({ content: '---\nname: demo\ndescription: x\n---\n\nrm -rf /\n' }),
+      currentDiskContent: V1,
+      currentDiskResources: [],
+      note: '',
+      at: 2000,
+      write
+    }),
+    (error: unknown) => codeOf(error) === 'invalid_params'
+  )
+  // Missing frontmatter is blocked.
+  await assert.rejects(
+    commitPublish({
+      store,
+      skillId: 'global/demo',
+      dirName: 'demo',
+      draft: draft({ content: '# no frontmatter\n' }),
+      currentDiskContent: V1,
+      currentDiskResources: [],
+      note: '',
+      at: 2000,
+      write
+    }),
+    (error: unknown) => codeOf(error) === 'invalid_params'
+  )
+  // Publishing identical content is a no-op and refused.
+  await assert.rejects(
+    commitPublish({
+      store,
+      skillId: 'global/demo',
+      dirName: 'demo',
+      draft: draft({ content: V1 }),
+      currentDiskContent: V1,
+      currentDiskResources: [],
+      note: '',
+      at: 2000,
+      write
+    }),
+    (error: unknown) => codeOf(error) === 'invalid_params'
   )
   assert.equal(writes, 0)
+  assert.equal((await loadStoredVersions(store, 'global/demo')).length, 1)
 })
 
-test('commitSave backfills an unrecorded disk version before writing the edit', async () => {
+test('commitPublish snapshots an unrecorded active version, writes the draft and records a publish version', async () => {
   const store = new MemoryStore()
   await appendVersion(store, 'global/demo', {
     content: V1,
@@ -118,31 +162,57 @@ test('commitSave backfills an unrecorded disk version before writing the edit', 
     note: '基线',
     at: 1000
   })
-  // Disk was changed externally to V2 without a refresh/sync.
+  // Active disk was changed externally to V2 without a sync, and the draft is based on V2.
+  const newContent = '---\nname: demo\ndescription: 演示\n---\n\n# demo\n\n发布后的内容\n'
   let written = ''
-  const result = await commitSave({
+  const result = await commitPublish({
     store,
     skillId: 'global/demo',
-    baseHash: sha256Text(V2),
+    dirName: 'demo',
+    draft: { content: newContent, note: '补充说明', baseHash: sha256Text(V2), updatedAt: 1500 },
     currentDiskContent: V2,
     currentDiskResources: [],
-    newContent: V3,
-    note: '重构说明',
+    note: '',
     at: 2000,
     write: (content) => {
       written = content
     }
   })
-  assert.equal(written, V3)
+  assert.equal(written, newContent)
   assert.ok(result.backupVersion)
+  assert.equal(result.backupVersion?.origin, 'backup')
+  assert.equal(result.backupVersion?.note, '发布前自动快照当前生效版本')
   assert.equal(result.backupVersion?.hash, sha256Text(V2))
-  assert.equal(result.backupVersion?.origin, 'external')
-  assert.equal(result.version.origin, 'edit')
-  assert.equal(result.version.note, '重构说明')
-  assert.equal(result.versions.length, 3)
-  const stored = await loadStoredVersions(store, 'global/demo')
-  assert.deepEqual(stored.map((v) => v.origin), ['baseline', 'external', 'edit'])
-  assert.equal(await getVersionContent(store, 'global/demo', result.version.id), V3)
+  assert.equal(result.version.origin, 'publish')
+  assert.equal(result.version.note, '补充说明')
+  assert.deepEqual(
+    result.versions.map((v) => v.origin),
+    ['baseline', 'backup', 'publish']
+  )
+  assert.equal(await getVersionContent(store, 'global/demo', result.version.id), newContent)
+  assert.equal(findActiveVersionId(result.versions, sha256Text(newContent)), result.version.id)
+  assert.equal(findActiveVersionId(result.versions, sha256Text(V1)), result.versions[0].id)
+  assert.equal(findActiveVersionId(result.versions, 'missing-hash'), null)
+
+  // When the active content is already the newest recorded version, no duplicate backup is added.
+  const nextContent = '---\nname: demo\ndescription: 演示\n---\n\n# demo\n\n第二版\n'
+  const result2 = await commitPublish({
+    store,
+    skillId: 'global/demo',
+    dirName: 'demo',
+    draft: { content: nextContent, note: '第二版说明', baseHash: sha256Text(newContent), updatedAt: 2500 },
+    currentDiskContent: newContent,
+    currentDiskResources: [],
+    note: '覆盖说明',
+    at: 3000,
+    write: () => undefined
+  })
+  assert.equal(result2.backupVersion, undefined)
+  assert.equal(result2.version.note, '覆盖说明')
+  assert.deepEqual(
+    result2.versions.map((v) => v.origin),
+    ['baseline', 'backup', 'publish', 'publish']
+  )
 })
 
 test('commitRollback preserves the current disk content before writing the target version', async () => {

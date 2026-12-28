@@ -30,7 +30,46 @@ export type Provenance = {
   sourceHash: string
 }
 
-export type VersionOrigin = 'baseline' | 'edit' | 'external' | 'rollback' | 'backup' | 'create' | 'import' | 'manual'
+export type VersionOrigin =
+  | 'baseline'
+  | 'edit'
+  | 'external'
+  | 'rollback'
+  | 'backup'
+  | 'create'
+  | 'import'
+  | 'manual'
+  | 'publish'
+
+/** A draft of SKILL.md kept in the plugin's own storage until the person publishes it. */
+export type StoredDraft = {
+  content: string
+  note: string
+  /** Hash of the active SKILL.md content this draft was based on. */
+  baseHash: string
+  updatedAt: number
+}
+
+export type RiskLevel = 'error' | 'warning'
+
+export type RiskIssue = {
+  level: RiskLevel
+  code: string
+  message: string
+}
+
+export type DraftInfo = {
+  content: string
+  note: string
+  baseHash: string
+  updatedAt: number
+  hash: string
+  issues: RiskIssue[]
+  /** Active disk content -> draft content. */
+  diff: DiffResult
+  /** The active SKILL.md still equals the draft's base (publishing will not overwrite a newer file). */
+  baseMatchesActive: boolean
+}
 
 export type VersionSummary = {
   id: string
@@ -65,6 +104,11 @@ export type SkillSummary = {
   latestVersionId?: string
   latestVersionAt?: number
   changedSinceSnapshot: boolean
+  /** Newest recorded version whose SKILL.md hash equals the active directory's content. */
+  activeVersionId?: string
+  /** A draft exists in plugin storage and awaits publishing to the active directory. */
+  hasDraft: boolean
+  draftUpdatedAt?: number
   provenance?: Provenance
 }
 
@@ -89,6 +133,8 @@ export type SkillDetail = {
   content: string
   resources: SkillResource[]
   versions: VersionSummary[]
+  /** Unpublished draft stored in plugin storage (never applied to the active directory yet). */
+  draft: DraftInfo | null
   provenance?: Provenance
   /** Disk content differs from the newest recorded version. */
   pendingChange: boolean

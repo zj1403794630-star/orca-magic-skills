@@ -1,18 +1,20 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
-import type { Provenance, RootConfig, ShareMode, TrashEntry } from '../types'
+import type { Provenance, RootConfig, ShareMode, StoredDraft, TrashEntry } from '../types'
+import { clearDraft, loadDraft, saveDraftRecord } from './drafts'
 import { SkillPanelError } from './errors'
 import {
   appendVersion,
-  loadStoredVersions,
-  type CommitRollbackResult,
-  type CommitSaveResult,
-  type StoredVersion,
-  type StoreLike,
+  commitPublish,
   commitRollback,
-  commitSave,
-  recordCurrentVersion
+  loadStoredVersions,
+  recordCurrentVersion,
+  type CommitPublishResult,
+  type CommitRollbackResult,
+  type StoredVersion,
+  type StoreLike
 } from './history'
+import { analyzeSkillContent, blockingIssues } from './risk'
 import {
   DISABLED_SKILL_FILE,
   SKILL_FILE,
@@ -23,7 +25,7 @@ import {
   type ScannedSkill
 } from './scanner'
 import { normalizeSkillName } from './sharing'
-import { normalizeNewlines, serializeSkillFile } from './text'
+import { normalizeNewlines, serializeSkillFile, sha256Text } from './text'
 
 export const TRASH_STORAGE_KEY = 'sp.trash'
 export const PROVENANCE_PREFIX = 'sp.provenance.'
@@ -260,37 +262,96 @@ export function createSkill(
   }
 }
 
-export type SaveSkillInput = {
+export type SaveDraftInput = {
   id: string
+  /** Hash of the active SKILL.md the editor was showing. */
   baseHash: string
   content: string
   note: string
 }
 
-export async function saveSkill(
+/**
+ * Stores an edit as a draft in plugin storage only: the active skill directory is untouched
+ * and running or new sessions keep reading the published content until the draft is published.
+ */
+export async function saveDraftForSkill(
   config: RootConfig,
   store: StoreLike,
-  input: SaveSkillInput,
+  input: SaveDraftInput,
   now: number
-): Promise<CommitSaveResult & { filePath: string }> {
-  if (typeof input.content !== 'string' || input.content.trim() === '') {
+): Promise<StoredDraft> {
+  const content = normalizeNewlines(input.content)
+  if (content.trim() === '') {
     throw new SkillPanelError('invalid_params', 'SKILL.md 内容不能为空。')
   }
   const skill = resolveSkill(config, input.id)
+  const errors = blockingIssues(analyzeSkillContent(content, { dirName: skill.dirName }))
+  if (errors.length > 0) {
+    throw new SkillPanelError(
+      'invalid_params',
+      `内容未通过风险检查：${errors.map((issue) => issue.message).join('；')}`
+    )
+  }
+  if (input.baseHash !== skill.hash) {
+    throw new SkillPanelError(
+      'conflict',
+      '生效目录中的 SKILL.md 已被外部修改，请刷新并重新打开编辑后再保存草稿。'
+    )
+  }
+  if (sha256Text(content) === skill.hash) {
+    throw new SkillPanelError('invalid_params', '草稿内容与当前生效内容相同，无需保存。')
+  }
+  const draft: StoredDraft = {
+    content,
+    note: (input.note ?? '').trim(),
+    baseHash: input.baseHash,
+    updatedAt: now
+  }
+  await saveDraftRecord(store, skill.id, draft)
+  return draft
+}
+
+export async function discardDraftForSkill(store: StoreLike, skillId: string): Promise<void> {
+  const parsed = parseSkillId(skillId)
+  if (!parsed) throw new SkillPanelError('invalid_params', `无效的技能标识：${skillId}`)
+  await clearDraft(store, skillId)
+}
+
+export type PublishDraftInput = {
+  id: string
+  note: string
+}
+
+/**
+ * Publishes the stored draft into the active skill directory. The active file is snapshotted
+ * first (when not already recorded), then replaced; only sessions started afterwards load it.
+ */
+export async function publishDraftForSkill(
+  config: RootConfig,
+  store: StoreLike,
+  input: PublishDraftInput,
+  now: number
+): Promise<CommitPublishResult & { filePath: string }> {
+  const skill = resolveSkill(config, input.id)
+  const draft = await loadDraft(store, skill.id)
+  if (!draft) {
+    throw new SkillPanelError('not_found', '该技能当前没有待发布的草稿。')
+  }
   const root = rootForSkill(config, skill)
   assertInside(root, skill.filePath, 'SKILL.md 路径')
   const diskContent = fs.readFileSync(skill.filePath, 'utf8')
-  const result = await commitSave({
+  const result = await commitPublish({
     store,
     skillId: skill.id,
-    baseHash: input.baseHash,
+    dirName: skill.dirName,
+    draft,
     currentDiskContent: diskContent,
     currentDiskResources: skill.resources,
-    newContent: normalizeNewlines(input.content),
-    note: input.note,
+    note: input.note ?? draft.note,
     at: now,
     write: (content) => writeSkillFile(skill.filePath, skill.fileIsSymlink, content)
   })
+  await clearDraft(store, skill.id)
   return { ...result, filePath: skill.filePath }
 }
 

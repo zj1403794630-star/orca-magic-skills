@@ -40,12 +40,16 @@ import {
   type TreeItem
 } from 'orca'
 import { relationSourceNotes } from './core/relationNotes'
+import { analyzeSkillContent } from './core/risk'
 import type {
   DiffResponse,
+  DiffResult,
+  DraftInfo,
   Provenance,
   RefreshResult,
   Relation,
   RelationType,
+  RiskIssue,
   ShareMode,
   SharingGroup,
   SkillDetail,
@@ -105,7 +109,7 @@ const graphExpandedAtom = atom<{ root: string; keys: string[] }>('sp.graphExpand
   keys: []
 })
 
-type EditDraft = { skillId: string; content: string; note: string }
+type EditDraft = { skillId: string; baseHash: string; content: string; note: string }
 
 type CreateForm = {
   scope: SkillSource
@@ -118,13 +122,23 @@ type CreateForm = {
 
 type ConfirmAction =
   | {
-      kind: 'save'
+      kind: 'saveDraft'
       skillId: string
       baseHash: string
       content: string
       note: string
       label: string
     }
+  | {
+      kind: 'publish'
+      skillId: string
+      skillName: string
+      note: string
+      issues: RiskIssue[]
+      diff: DiffResult | null
+      label: string
+    }
+  | { kind: 'discardDraft'; skillId: string; skillName: string; label: string }
   | { kind: 'toggle'; skillId: string; enabled: boolean; label: string }
   | { kind: 'delete'; skillId: string; label: string }
   | {
@@ -187,13 +201,14 @@ const ORIGIN_LABELS: Record<VersionOrigin, string> = {
   backup: '自动保留',
   create: '新建',
   import: '共享导入',
-  manual: '手动记录'
+  manual: '手动记录',
+  publish: '发布生效'
 }
 
 function originTone(origin: VersionOrigin): Tone {
   if (origin === 'rollback') return 'warning'
   if (origin === 'external') return 'warning'
-  if (origin === 'edit' || origin === 'create') return 'accent'
+  if (origin === 'edit' || origin === 'create' || origin === 'publish') return 'accent'
   if (origin === 'import') return 'success'
   return 'neutral'
 }
@@ -382,12 +397,50 @@ function selectSkill(id: string): void {
 
 function startEdit(skill: SkillSummary): void {
   const detail = read(detailAtom)
+  const current = detail && detail.summary.id === skill.id ? detail : null
   set(editDraftAtom, {
     skillId: skill.id,
-    content: detail?.content ?? '',
-    note: ''
+    baseHash: current?.summary.hash ?? skill.hash,
+    content: current?.draft?.content ?? current?.content ?? '',
+    note: current?.draft?.note ?? ''
   })
   set(confirmAtom, null)
+}
+
+function requestPublishDraft(skill: SkillSummary, detail: SkillDetail): void {
+  const draft = detail.draft
+  if (!draft) {
+    set(errorAtom, '当前没有待发布的草稿。')
+    return
+  }
+  const errors = draft.issues.filter((issue) => issue.level === 'error')
+  if (errors.length > 0) {
+    set(errorAtom, `草稿未通过风险检查，不能发布：${errors.map((issue) => issue.message).join('；')}`)
+    return
+  }
+  if (!draft.baseMatchesActive) {
+    set(errorAtom, '生效目录内容在草稿保存后已变化，草稿基准已过期；请先继续编辑并保存草稿（以当前生效内容为基准），或丢弃草稿。')
+    return
+  }
+  set(errorAtom, null)
+  set(confirmAtom, {
+    kind: 'publish',
+    skillId: skill.id,
+    skillName: skill.name,
+    note: draft.note,
+    issues: draft.issues,
+    diff: draft.diff,
+    label: `发布「${skill.name}」的草稿到生效目录`
+  })
+}
+
+function requestDiscardDraft(skill: SkillSummary): void {
+  set(confirmAtom, {
+    kind: 'discardDraft',
+    skillId: skill.id,
+    skillName: skill.name,
+    label: `丢弃「${skill.name}」的草稿`
+  })
 }
 
 function requestToggle(skill: SkillSummary): void {
@@ -457,18 +510,22 @@ function describeConfirm(action: ConfirmAction): string {
   const state = read(stateAtom)
   const skillName = (id: string) => state?.skills.find((skill) => skill.id === id)?.name ?? id
   switch (action.kind) {
-    case 'save':
-      return `将写入「${skillName(action.skillId)}」的 SKILL.md 并记录为新版本（基准哈希 ${action.baseHash.slice(0, 8)}）。变更说明：${action.note.trim() || '（无）'}。保存前会再次校验磁盘哈希，若文件已被外部修改会拒绝覆盖。`
+    case 'saveDraft':
+      return `将把编辑内容保存为「${skillName(action.skillId)}」的草稿：只写入插件存储，不修改生效目录，运行中的旧会话与新会话都不会读到它。之后还需要「发布草稿」才会写入生效目录（仅对新会话生效）。基准哈希 ${action.baseHash.slice(0, 8)}；变更说明：${action.note.trim() || '（无）'}。保存前会再次校验生效目录内容是否被外部修改。`
+    case 'publish':
+      return `将把草稿发布到「${action.skillName}」的生效目录（写入 SKILL.md）。发布前会自动快照当前生效版本（若尚未快照），发布本身记录为新版本。发布只对新会话生效：运行中的旧会话不受影响，之后新启动的会话才会加载新版本；请确认下方风险检查与差异预览。`
+    case 'discardDraft':
+      return `将丢弃「${action.skillName}」已保存的草稿（只删除插件存储里的草稿，不影响生效目录与版本历史）。`
     case 'toggle':
       return action.enabled
-        ? `将把「${skillName(action.skillId)}」的 SKILL.md.disabled 改回 SKILL.md，重新启用该技能。`
-        : `将把「${skillName(action.skillId)}」的 SKILL.md 重命名为 SKILL.md.disabled 以停用（可随时启用恢复，内容不会丢失）。`
+        ? `将把「${skillName(action.skillId)}」的 SKILL.md.disabled 改回 SKILL.md，重新启用该技能（仅对新会话生效，运行中的旧会话不受影响）。`
+        : `将把「${skillName(action.skillId)}」的 SKILL.md 重命名为 SKILL.md.disabled 以停用（可随时启用恢复，内容不会丢失；仅对新会话生效，运行中的旧会话不受影响）。`
     case 'delete':
-      return `将把「${skillName(action.skillId)}」的整个目录移动到所在技能根目录的 .trash 回收站（不会硬删除），并自动保留当前版本快照。之后可在回收站中恢复。`
+      return `将把「${skillName(action.skillId)}」的整个目录移动到所在技能根目录的 .trash 回收站（不会硬删除），并自动保留当前版本快照。之后可在回收站中恢复；删除只对新会话生效。`
     case 'rollback':
-      return `将把「${skillName(action.skillId)}」的 SKILL.md 回退到 ${action.versionLabel}。回退前会自动保留当前版本（若当前磁盘内容尚未快照），回退本身也会记录为新版本。`
+      return `将把「${skillName(action.skillId)}」的 SKILL.md 回退到 ${action.versionLabel}。回退前会自动保留当前版本（若当前磁盘内容尚未快照），回退本身也会记录为新版本。回退会立即写入生效目录，仅对新会话生效（运行中的旧会话不受影响）；已有草稿会保留但其基准可能变为过期。`
     case 'record':
-      return `将把「${skillName(action.skillId)}」当前磁盘上的 SKILL.md 记录为新版本${action.note.trim() ? `，说明：${action.note.trim()}` : ''}。`
+      return `将把「${skillName(action.skillId)}」当前磁盘上的 SKILL.md 记录为新版本${action.note.trim() ? `，说明：${action.note.trim()}` : ''}（只更新版本快照，不修改生效目录）。`
     case 'annotate': {
       const detail = read(historyDetailAtom)
       const index = detail?.versions.findIndex((version) => version.id === action.versionId) ?? -1
@@ -480,15 +537,15 @@ function describeConfirm(action: ConfirmAction): string {
         action.input.scope === 'global'
           ? '全局技能目录'
           : `bot「${state?.bots.find((bot) => bot.id === action.input.botId)?.name ?? action.input.botId ?? ''}」的 skills 目录`
-      return `将在${where}创建目录「${action.input.dirName}」并写入初始 SKILL.md，同时记录初始版本快照。目标已存在时会拒绝创建。`
+      return `将在${where}创建目录「${action.input.dirName}」并写入初始 SKILL.md，同时记录初始版本快照（新建即生效，仅对新会话生效；运行中的旧会话不受影响）。目标已存在时会拒绝创建。`
     }
     case 'share': {
       const target = state?.bots.find((bot) => bot.id === action.targetBotId)
       const modeLabel = action.mode === 'symlink' ? '软链接' : '复制并记录来源'
-      return `将把「${skillName(action.sourceId)}」以${modeLabel}方式共享到 bot「${target?.name ?? action.targetBotId}」的 skills 目录（${action.mode === 'symlink' ? '创建目录链接，内容始终与源一致' : '复制文件并记录来源'}）。目标已存在同名技能时会拒绝，不会覆盖。`
+      return `将把「${skillName(action.sourceId)}」以${modeLabel}方式共享到 bot「${target?.name ?? action.targetBotId}」的 skills 目录（${action.mode === 'symlink' ? '创建目录链接，内容始终与源一致' : '复制文件并记录来源'}）。共享写入目标 bot 的生效目录，仅对之后新开的会话生效；运行中的旧会话不受影响。目标已存在同名技能时会拒绝，不会覆盖。`
     }
     case 'restore':
-      return `将把回收站中的「${action.label}」移回原位置。若原位置已被占用会拒绝恢复。`
+      return `将把回收站中的「${action.label}」移回原位置。若原位置已被占用会拒绝恢复；恢复只对新会话生效。`
   }
 }
 
@@ -501,16 +558,34 @@ function confirmTone(action: ConfirmAction): Tone {
 async function executeConfirm(): Promise<void> {
   const action = read(confirmAtom)
   if (!action) return
-  if (action.kind === 'save') {
-    await runWrite('保存修改', async () => {
-      const result = await plugin.request('skills.save', {
+  if (action.kind === 'saveDraft') {
+    await runWrite('保存草稿', async () => {
+      await plugin.request('skills.saveDraft', {
         id: action.skillId,
         baseHash: action.baseHash,
         content: action.content,
         note: action.note
       })
       set(editDraftAtom, null)
-      return `已保存修改并记录为新版本（${result.versionId}）。`
+      return '草稿已保存（仅插件存储，未发布，不影响生效目录）。请在草稿卡片中检查风险与差异后再发布。'
+    })
+  } else if (action.kind === 'publish') {
+    await runWrite('发布草稿', async () => {
+      const result = await plugin.request('skills.publishDraft', {
+        id: action.skillId,
+        note: action.note
+      })
+      set(editDraftAtom, null)
+      set(historyDiffAtom, null)
+      return result.backupVersionId
+        ? `已发布到生效目录并记录为新版本（${result.versionId}）；发布前已自动快照当前生效版本（${result.backupVersionId}）。发布只对新会话生效，运行中的旧会话不受影响。`
+        : `已发布到生效目录并记录为新版本（${result.versionId}）；当前生效版本此前已快照。发布只对新会话生效，运行中的旧会话不受影响。`
+    })
+  } else if (action.kind === 'discardDraft') {
+    await runWrite('丢弃草稿', async () => {
+      await plugin.request('skills.discardDraft', { id: action.skillId })
+      set(editDraftAtom, null)
+      return `已丢弃「${action.skillName}」的草稿，生效目录未变化。`
     })
   } else if (action.kind === 'toggle') {
     await runWrite(action.enabled ? '启用技能' : '停用技能', async () => {
@@ -536,8 +611,8 @@ async function executeConfirm(): Promise<void> {
       })
       set(historyDiffAtom, null)
       return result.backupVersionId
-        ? `已回退到 ${action.versionLabel}；回退前已自动保留当前版本（${result.backupVersionId}），回退记录为新版本（${result.versionId}）。`
-        : `已回退到 ${action.versionLabel}，并记录为新版本（${result.versionId}）。`
+        ? `已回退到 ${action.versionLabel}；回退前已自动保留当前版本（${result.backupVersionId}），回退记录为新版本（${result.versionId}）。回退只对新会话生效，运行中的旧会话不受影响。`
+        : `已回退到 ${action.versionLabel}，并记录为新版本（${result.versionId}）。回退只对新会话生效，运行中的旧会话不受影响。`
     })
   } else if (action.kind === 'record') {
     await runWrite('记录当前内容', async () => {
@@ -703,18 +778,81 @@ export default function Panel() {
 
 function renderConfirm(action: ConfirmAction): OrcaNode {
   const busy = read(busyAtom)
+  const blocked = action.kind === 'publish' && action.issues.some((issue) => issue.level === 'error')
+  const diff = action.kind === 'publish' ? action.diff : null
+  const diffAdds = diff ? diff.adds : 0
+  const diffDels = diff ? diff.dels : 0
   return (
     <Card title="确认操作" description={action.label}>
       <Stack gap="sm">
         <Text size="sm">{describeConfirm(action)}</Text>
+        {action.kind === 'publish' ? (
+          <Stack gap="xs">
+            <Text weight="semibold" size="sm">
+              发布前风险检查
+            </Text>
+            {action.issues.length === 0 ? (
+              <Text size="xs" tone="success">
+                风险检查通过：frontmatter、非空内容、破坏性命令检查均未发现问题。
+              </Text>
+            ) : (
+              action.issues.map((issue, index) => (
+                <Callout
+                  key={`publish-risk-${index}`}
+                  tone={issue.level === 'error' ? 'danger' : 'warning'}
+                  icon={issue.level === 'error' ? 'error' : 'warning'}
+                  title={issue.level === 'error' ? '阻止发布' : '提示'}
+                >
+                  <Text size="xs">{issue.message}</Text>
+                </Callout>
+              ))
+            )}
+            {action.note.trim() !== '' ? (
+              <Text size="xs">变更说明：{action.note}</Text>
+            ) : null}
+            {diff ? (
+              diff.identical ? (
+                <Text size="xs" muted>
+                  草稿与当前生效内容一致，无需发布。
+                </Text>
+              ) : (
+                <Stack gap="xs">
+                  <Row gap="xs" wrap align="center">
+                    <Text size="xs" muted>
+                      生效内容 → 草稿差异：
+                    </Text>
+                    <Badge tone="success">+{diffAdds}</Badge>
+                    <Badge tone="danger">-{diffDels}</Badge>
+                  </Row>
+                  <CodeView
+                    code={diff.unified}
+                    label="发布前差异预览（unified diff）"
+                    wrap
+                    maxHeight="md"
+                  />
+                </Stack>
+              )
+            ) : null}
+            <Callout tone="accent" icon="info">
+              <Text size="xs">
+                发布只对新会话生效：运行中的旧会话不受影响，之后新启动的会话才会重新扫描并加载新版本。
+              </Text>
+            </Callout>
+          </Stack>
+        ) : null}
+        {blocked ? (
+          <Callout tone="danger" icon="error">
+            <Text size="xs">风险检查存在阻断项，当前不能确认发布；请返回编辑草稿修复后再试。</Text>
+          </Callout>
+        ) : null}
         <Text muted size="xs">
-          这是二次确认：只有点击「确认执行」后才会写入磁盘或修改插件记录；默认为只读展示。
+          这是二次确认：只有点击「确认执行」后才会写入磁盘或修改插件记录；默认为只读展示。对生效目录的写入（发布 / 回退 / 启停 / 新建 / 共享等）只对之后新开的会话生效，运行中的旧会话不受影响。
         </Text>
         <Row gap="xs" wrap>
           <Button
             tone={confirmTone(action)}
             icon="check"
-            disabled={busy !== null}
+            disabled={busy !== null || blocked}
             onPress={() => void executeConfirm()}
           >
             确认执行
@@ -862,6 +1000,7 @@ function skillListDescription(skill: SkillSummary): string {
   if (skill.isSymlink) parts.push('软链接')
   if (skill.fileIsSymlink) parts.push('SKILL.md 软链接')
   if (skill.provenance) parts.push(skill.provenance.mode === 'symlink' ? '软链接共享' : '复制共享')
+  if (skill.hasDraft) parts.push('有草稿待发布')
   if (skill.changedSinceSnapshot) parts.push('有未快照改动')
   return parts.join(' · ')
 }
@@ -874,7 +1013,10 @@ function renderCreateForm(state: RefreshResult): OrcaNode {
     ...state.bots.map((bot) => ({ value: `bot:${bot.id}`, label: `Bot：${bot.name}（${bot.id}）` }))
   ]
   return (
-    <Card title="新建技能" description="在选定位置创建目录与 SKILL.md；创建后自动记录初始版本。">
+    <Card
+      title="新建技能"
+      description="在选定位置创建目录与 SKILL.md；新建即写入生效目录并记录初始版本（仅对新会话生效，运行中的旧会话不受影响）。"
+    >
       <Stack gap="sm">
         <Select
           label="创建位置"
@@ -964,7 +1106,11 @@ function renderSkillDetail(state: RefreshResult, detail: SkillDetail | null): Or
   const skill = state.skills.find((item) => item.id === selectedId)
   if (!skill) return null
   const editing = Boolean(draft && draft.skillId === skill.id)
-  const latestHash = detail?.summary.id === skill.id ? detail.summary.hash : skill.hash
+  const joinedDetail = detail && detail.summary.id === skill.id ? detail : null
+  const versions = joinedDetail?.versions ?? []
+  const activeIndex = versions.findIndex((version) => version.id === skill.activeVersionId)
+  const activeLabel = activeIndex >= 0 ? `v${activeIndex + 1}` : '未记录'
+  const draftInfo = joinedDetail?.draft ?? null
 
   return (
     <Card title={`技能详情：${skill.name}`} description={skill.description || '（无描述）'}>
@@ -977,12 +1123,49 @@ function renderSkillDetail(state: RefreshResult, detail: SkillDetail | null): Or
           {skill.isSymlink ? <Badge tone="accent">软链接</Badge> : null}
           {skill.fileIsSymlink ? <Badge tone="accent">SKILL.md 为软链接</Badge> : null}
           <Badge tone="neutral">{skill.versionCount} 个版本</Badge>
+          {draftInfo ? <Badge tone="warning">有草稿待生效</Badge> : null}
           {skill.provenance ? (
             <Badge tone="neutral">
               {skill.provenance.mode === 'symlink' ? '软链接共享' : '复制共享'}
             </Badge>
           ) : null}
         </Row>
+
+        <Box border radius="sm" padding="sm" background="muted">
+          <Stack gap="xs">
+            <Row gap="xs" wrap align="center">
+              <Badge tone="success">当前生效版本：{activeLabel}</Badge>
+              <Text size="xs" muted>
+                生效文件 {skill.enabled ? 'SKILL.md' : 'SKILL.md.disabled'} · 哈希 {skill.hash.slice(0, 10)}
+              </Text>
+            </Row>
+            <Row gap="xs" wrap align="center">
+              <Badge
+                tone={
+                  draftInfo
+                    ? draftInfo.baseMatchesActive
+                      ? 'warning'
+                      : 'danger'
+                    : 'neutral'
+                }
+              >
+                {draftInfo
+                  ? draftInfo.baseMatchesActive
+                    ? '草稿：待生效'
+                    : '草稿：基准已过期'
+                  : '草稿：无'}
+              </Badge>
+              {draftInfo ? (
+                <Text size="xs" muted>
+                  更新于 {formatTime(draftInfo.updatedAt)} · 哈希 {draftInfo.hash.slice(0, 10)}
+                </Text>
+              ) : null}
+            </Row>
+            <Text size="xs" muted>
+              编辑只写入草稿（插件存储），不会改动生效目录；发布草稿后才写入生效目录，且只对新会话生效——运行中的旧会话不受影响。
+            </Text>
+          </Stack>
+        </Box>
 
         {loading ? (
           <Row gap="xs" align="center">
@@ -1001,7 +1184,7 @@ function renderSkillDetail(state: RefreshResult, detail: SkillDetail | null): Or
             ...(skill.symlinkTarget
               ? [{ label: '软链接目标', value: skill.symlinkTarget, code: true }]
               : []),
-            { label: '内容哈希', value: skill.hash.slice(0, 16), code: true },
+            { label: '生效内容哈希', value: skill.hash.slice(0, 16), code: true },
             { label: 'SKILL.md 大小', value: `${skill.size} 字节` },
             { label: '资源文件', value: `${skill.resourceCount} 个` },
             ...(skill.provenance
@@ -1019,7 +1202,7 @@ function renderSkillDetail(state: RefreshResult, detail: SkillDetail | null): Or
 
         <Row gap="xs" align="center" wrap>
           <Text muted size="xs">
-            最后修改：
+            生效文件最后修改：
           </Text>
           {skill.mtimeMs > 0 ? (
             <RelativeTime at={skill.mtimeMs} format="long" muted />
@@ -1037,7 +1220,7 @@ function renderSkillDetail(state: RefreshResult, detail: SkillDetail | null): Or
             variant={editing ? 'solid' : 'outline'}
             onPress={() => startEdit(skill)}
           >
-            {editing ? '编辑中' : '编辑'}
+            {editing ? '编辑中' : draftInfo ? '继续编辑草稿' : '编辑草稿'}
           </Button>
           <Button
             size="sm"
@@ -1066,70 +1249,249 @@ function renderSkillDetail(state: RefreshResult, detail: SkillDetail | null): Or
         </Row>
 
         {editing && draft ? (
-          <Stack gap="sm">
-            <Textarea
-              label="SKILL.md 内容（编辑）"
-              rows={16}
-              value={draft.content}
-              onChange={(value) =>
-                update(editDraftAtom, (current) =>
-                  current ? { ...current, content: value } : current
-                )
-              }
-            />
-            <Input
-              label="变更说明"
-              placeholder="这次改了什么？将写入版本时间线"
-              value={draft.note}
-              onChange={(value) =>
-                update(editDraftAtom, (current) =>
-                  current ? { ...current, note: value } : current
-                )
-              }
-            />
-            <Row gap="xs" wrap>
-              <Button
-                size="sm"
-                icon="check"
-                tone="accent"
-                onPress={() => {
-                  const current = read(editDraftAtom)
-                  if (!current) return
-                  if (current.content.trim() === '') {
-                    set(errorAtom, 'SKILL.md 内容不能为空。')
-                    return
-                  }
-                  const baseContent = read(detailAtom)?.content ?? ''
-                  if (current.content === baseContent) {
-                    set(errorAtom, '内容没有变化，无需保存。')
-                    return
-                  }
-                  set(errorAtom, null)
-                  set(confirmAtom, {
-                    kind: 'save',
-                    skillId: skill.id,
-                    baseHash: latestHash,
-                    content: current.content,
-                    note: current.note,
-                    label: `保存「${skill.name}」的修改`
-                  })
-                }}
-              >
-                保存修改
-              </Button>
-              <Button size="sm" variant="ghost" onPress={() => set(editDraftAtom, null)}>
-                取消编辑
-              </Button>
-            </Row>
-            <Text muted size="xs">
-              保存前会再次校验磁盘文件哈希；若内容已被外部改动会拒绝覆盖。保存成功后自动记录新版本，旧版本可在「版本与变更」中回退。
-            </Text>
-          </Stack>
+          renderEditor(skill, joinedDetail, draft)
         ) : (
-          renderSkillContent(skill, detail, contentMode)
+          <Stack gap="sm">
+            {joinedDetail && joinedDetail.draft
+              ? renderDraftCard(skill, joinedDetail, joinedDetail.draft)
+              : null}
+            {renderSkillContent(skill, joinedDetail, contentMode)}
+          </Stack>
         )}
       </Stack>
     </Card>
+  )
+}
+
+function renderEditor(skill: SkillSummary, detail: SkillDetail | null, draft: EditDraft): OrcaNode {
+  const issues = analyzeSkillContent(draft.content, { dirName: skill.dirName })
+  const errors = issues.filter((issue) => issue.level === 'error')
+  const warnings = issues.filter((issue) => issue.level === 'warning')
+  const stale = detail !== null && detail.summary.hash !== draft.baseHash
+  return (
+    <Stack gap="sm">
+      <Textarea
+        label="SKILL.md 内容（草稿编辑）"
+        rows={16}
+        value={draft.content}
+        onChange={(value) =>
+          update(editDraftAtom, (current) =>
+            current ? { ...current, content: value } : current
+          )
+        }
+      />
+      <Input
+        label="变更说明"
+        placeholder="这次改了什么？随草稿保存，发布时写入版本时间线"
+        value={draft.note}
+        onChange={(value) =>
+          update(editDraftAtom, (current) => (current ? { ...current, note: value } : current))
+        }
+      />
+      <Box border radius="sm" padding="sm">
+        <Stack gap="xs">
+          <Text weight="semibold" size="xs">
+            风险检查（实时）
+          </Text>
+          {errors.length === 0 && warnings.length === 0 ? (
+            <Text size="xs" tone="success">
+              风险检查通过：frontmatter、非空内容、破坏性命令检查均未发现问题。
+            </Text>
+          ) : null}
+          {errors.map((issue, index) => (
+            <Callout
+              key={`edit-risk-error-${index}`}
+              tone="danger"
+              icon="error"
+              title="阻止保存/发布"
+            >
+              <Text size="xs">{issue.message}</Text>
+            </Callout>
+          ))}
+          {warnings.map((issue, index) => (
+            <Callout
+              key={`edit-risk-warning-${index}`}
+              tone="warning"
+              icon="warning"
+              title="提示"
+            >
+              <Text size="xs">{issue.message}</Text>
+            </Callout>
+          ))}
+          {stale ? (
+            <Callout tone="warning" icon="warning" title="草稿基准已过期">
+              <Text size="xs">
+                生效目录内容在草稿保存后已变化；保存草稿会以当前生效内容为基准并更新草稿。
+              </Text>
+            </Callout>
+          ) : null}
+        </Stack>
+      </Box>
+      <Row gap="xs" wrap>
+        <Button
+          size="sm"
+          icon="check"
+          tone="accent"
+          onPress={() => {
+            const current = read(editDraftAtom)
+            if (!current) return
+            if (current.content.trim() === '') {
+              set(errorAtom, 'SKILL.md 内容不能为空。')
+              return
+            }
+            const liveIssues = analyzeSkillContent(current.content, { dirName: skill.dirName })
+            const liveErrors = liveIssues.filter((issue) => issue.level === 'error')
+            if (liveErrors.length > 0) {
+              set(errorAtom, `草稿未通过风险检查：${liveErrors.map((issue) => issue.message).join('；')}`)
+              return
+            }
+            const currentDetail = read(detailAtom)
+            const baseContent = currentDetail?.content ?? ''
+            if (current.content === baseContent) {
+              set(errorAtom, '内容与当前生效内容相同，无需保存草稿。')
+              return
+            }
+            set(errorAtom, null)
+            set(confirmAtom, {
+              kind: 'saveDraft',
+              skillId: skill.id,
+              baseHash: current.baseHash,
+              content: current.content,
+              note: current.note,
+              label: `保存「${skill.name}」的草稿`
+            })
+          }}
+        >
+          保存草稿
+        </Button>
+        <Button size="sm" variant="ghost" onPress={() => set(editDraftAtom, null)}>
+          取消编辑
+        </Button>
+      </Row>
+      <Text muted size="xs">
+        保存草稿不会改动生效目录，也不会影响运行中或新开的会话；需要点击草稿卡片上的「发布草稿」并在确认框检查差异与风险后，才会写入生效目录。
+      </Text>
+    </Stack>
+  )
+}
+
+function renderDraftCard(skill: SkillSummary, detail: SkillDetail, draft: DraftInfo): OrcaNode {
+  const errors = draft.issues.filter((issue) => issue.level === 'error')
+  const warnings = draft.issues.filter((issue) => issue.level === 'warning')
+  const canPublish = errors.length === 0 && draft.baseMatchesActive
+  return (
+    <Box border="warning" radius="sm" padding="sm">
+      <Stack gap="sm">
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Row gap="xs" wrap align="center">
+            <Text weight="semibold" size="sm">
+              未发布草稿（待生效）
+            </Text>
+            {errors.length === 0 ? (
+              <Badge tone="success">风险检查通过</Badge>
+            ) : (
+              <Badge tone="danger">{errors.length} 项阻断</Badge>
+            )}
+            {warnings.length > 0 ? <Badge tone="warning">{warnings.length} 项提示</Badge> : null}
+            {draft.baseMatchesActive ? (
+              <Badge tone="warning">待发布</Badge>
+            ) : (
+              <Badge tone="danger">基准已过期</Badge>
+            )}
+          </Row>
+          <RelativeTime at={draft.updatedAt} format="long" muted />
+        </Row>
+        <Text size="xs" muted>
+          草稿仅保存在插件存储中（更新于 {formatTime(draft.updatedAt)}，哈希{' '}
+          {draft.hash.slice(0, 10)}）；生效目录未改动。
+        </Text>
+        {draft.note.trim() !== '' ? (
+          <Text size="sm">变更说明：{draft.note}</Text>
+        ) : (
+          <Text size="xs" muted>
+            （草稿未填写变更说明）
+          </Text>
+        )}
+        {!draft.baseMatchesActive ? (
+          <Callout tone="danger" icon="error" title="生效目录内容已变化，草稿基准过期">
+            <Text size="xs">
+              生效目录的 SKILL.md 在草稿保存后被修改，当前不能发布（避免覆盖新内容）。请「继续编辑草稿」并重新保存（会以最新生效内容为基准），或丢弃草稿。
+            </Text>
+          </Callout>
+        ) : null}
+        {errors.map((issue, index) => (
+          <Callout key={`draft-risk-error-${index}`} tone="danger" icon="error" title="阻止发布">
+            <Text size="xs">{issue.message}</Text>
+          </Callout>
+        ))}
+        {warnings.map((issue, index) => (
+          <Callout key={`draft-risk-warning-${index}`} tone="warning" icon="warning" title="提示">
+            <Text size="xs">{issue.message}</Text>
+          </Callout>
+        ))}
+        <Stack gap="xs">
+          <Row gap="xs" wrap align="center">
+            <Text weight="semibold" size="xs">
+              草稿与当前生效内容差异
+            </Text>
+            {draft.diff.identical ? (
+              <Badge tone="success">内容一致</Badge>
+            ) : (
+              <>
+                <Badge tone="success">+{draft.diff.adds}</Badge>
+                <Badge tone="danger">-{draft.diff.dels}</Badge>
+              </>
+            )}
+          </Row>
+          {draft.diff.identical ? (
+            <Text size="xs" muted>
+              草稿内容与生效内容相同，无需发布。
+            </Text>
+          ) : (
+            <CodeView
+              code={draft.diff.unified}
+              label="草稿 diff（生效内容 → 草稿）"
+              wrap
+              maxHeight="md"
+            />
+          )}
+        </Stack>
+        <Row gap="xs" wrap align="center">
+          <Button
+            size="sm"
+            icon="upload"
+            tone="accent"
+            variant="outline"
+            disabled={!canPublish}
+            onPress={() => requestPublishDraft(skill, detail)}
+          >
+            发布草稿
+          </Button>
+          <Button size="sm" icon="edit" variant="outline" onPress={() => startEdit(skill)}>
+            继续编辑草稿
+          </Button>
+          <Button
+            size="sm"
+            icon="delete"
+            variant="outline"
+            tone="danger"
+            onPress={() => requestDiscardDraft(skill)}
+          >
+            丢弃草稿
+          </Button>
+        </Row>
+        {!canPublish ? (
+          <Text size="xs" tone="danger">
+            {errors.length > 0
+              ? '存在阻断风险项，修复后才能发布。'
+              : '草稿基准已过期，请继续编辑并重新保存草稿后再发布。'}
+          </Text>
+        ) : null}
+        <Text size="xs" muted>
+          发布草稿需要再次确认（展示风险检查与差异预览）；发布前会自动快照当前生效版本，发布只对新会话生效，运行中的旧会话不受影响。
+        </Text>
+      </Stack>
+    </Box>
   )
 }
 
@@ -1149,7 +1511,7 @@ function renderSkillContent(
     <Stack gap="xs">
       <Row justify="between" align="center" gap="xs">
         <Text weight="semibold" size="sm">
-          SKILL.md 内容
+          当前生效的 SKILL.md 内容（新会话读取）
         </Text>
         <Row gap="xs">
           <Button
@@ -1183,7 +1545,7 @@ function renderSkillContent(
         <CodeView
           code={detail.content}
           language="markdown"
-          label="SKILL.md"
+          label="SKILL.md（当前生效）"
           lineNumbers
           wrap
           maxHeight="md"
@@ -1194,7 +1556,7 @@ function renderSkillContent(
         <Callout tone="warning" icon="warning">
           <Text size="xs">
             {detail.pendingChange
-              ? '磁盘内容与最新版本快照不一致。可到「版本与变更」查看差异并记录为新版本。'
+              ? '生效目录内容与最新版本快照不一致（可能是外部改动）。可到「版本与变更」查看差异并记录为新版本。'
               : '资源文件清单与最新版本快照不一致。可到「版本与变更」记录为新版本。'}
           </Text>
         </Callout>
@@ -1296,7 +1658,7 @@ function renderHistoryTab(state: RefreshResult): OrcaNode {
       {!historyId ? (
         <EmptyState
           title="选择技能查看版本历史"
-          description="每个技能在首次扫描时建立基线快照；之后的编辑、回退与外部改动都会记录为版本，可查看差异、写变更说明并一键回退。"
+          description="每个技能在首次扫描时建立基线快照；之后发布的草稿、回退与外部改动都会记录为版本，可查看差异、写变更说明并一键回退。编辑草稿不会产生版本，只有发布（或回退/外部改动）才会写入生效目录并形成新版本。"
           icon="layers"
         />
       ) : null}
@@ -1322,6 +1684,10 @@ function renderHistoryDetail(state: RefreshResult, detail: SkillDetail): OrcaNod
   const versions = detail.versions
   const latest = versions[versions.length - 1]
   const latestLabel = `v${versions.length}`
+  const activeVersionId = detail.summary.activeVersionId ?? null
+  const activeIndex = versions.findIndex((version) => version.id === activeVersionId)
+  const activeLabel = activeIndex >= 0 ? `v${activeIndex + 1}` : '未记录'
+  const draftInfo = detail.draft
   const diffState = read(historyDiffAtom)
   const baseId = read(historyDiffBaseAtom)
   const targetId = read(historyDiffTargetAtom)
@@ -1344,6 +1710,8 @@ function renderHistoryDetail(state: RefreshResult, detail: SkillDetail): OrcaNod
         <Badge tone="accent">{detail.summary.name}</Badge>
         <Badge tone="neutral">{sourceLabel(detail.summary)}</Badge>
         <Badge tone="neutral">{versions.length} 个版本</Badge>
+        <Badge tone="success">当前生效版本：{activeLabel}</Badge>
+        {draftInfo ? <Badge tone="warning">草稿待生效</Badge> : null}
         {latest ? <Badge tone="neutral">最新哈希 {latest.hash.slice(0, 10)}</Badge> : null}
         {detail.summary.enabled ? (
           <Badge tone="success">已启用</Badge>
@@ -1351,6 +1719,37 @@ function renderHistoryDetail(state: RefreshResult, detail: SkillDetail): OrcaNod
           <Badge tone="warning">已禁用</Badge>
         )}
       </Row>
+
+      {draftInfo ? (
+        <Callout tone="accent" icon="info" title="该技能有未发布草稿（待生效）">
+          <Stack gap="xs">
+            <Text size="xs">
+              {`草稿更新于 ${formatTime(draftInfo.updatedAt)}${
+                draftInfo.note.trim() ? `，说明：${draftInfo.note}` : ''
+              }。草稿尚未写入生效目录，不影响运行中的旧会话与新开会话；发布草稿后只对新会话生效。${
+                activeVersionId
+                  ? ''
+                  : ' 注意：当前生效文件内容尚未对应任何已记录版本，可先用下方「记录为新版本」建立快照。'
+              }`}
+            </Text>
+            <Row gap="xs" wrap>
+              <Button
+                size="xs"
+                icon="upload"
+                variant="outline"
+                onPress={() => {
+                  set(selectedSkillIdAtom, historyId)
+                  set(editDraftAtom, null)
+                  set(tabAtom, 'skills')
+                  void loadDetail(historyId)
+                }}
+              >
+                前往技能页处理草稿
+              </Button>
+            </Row>
+          </Stack>
+        </Callout>
+      ) : null}
 
       <Box border radius="sm" padding="sm">
         <Stack gap="xs">
@@ -1479,6 +1878,9 @@ function renderHistoryDetail(state: RefreshResult, detail: SkillDetail): OrcaNod
                       {versionOriginText(version.origin)}
                     </Badge>
                     {isLatest ? <Badge tone="success">最新</Badge> : null}
+                    {version.id === activeVersionId ? (
+                      <Badge tone="success">当前生效</Badge>
+                    ) : null}
                     <RelativeTime at={version.at} format="long" muted />
                   </Row>
                   <Text size="xs" muted>

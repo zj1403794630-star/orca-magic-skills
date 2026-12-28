@@ -141,6 +141,7 @@ export function makeSummary(overrides: Partial<SkillSummary> & { id: string; nam
     resourceCount: 0,
     versionCount: 1,
     changedSinceSnapshot: false,
+    hasDraft: false,
     ...overrides
   }
 }

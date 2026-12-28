@@ -101,37 +101,130 @@ test('refresh scans skills, creates baselines, and derives sharing and relations
   })
 })
 
-test('edit, diff, external change detection, annotation and rollback flow', async () => {
+test('draft isolation, risk checks, publish, external changes, annotation and rollback flow', async () => {
   await withWorkspace(async (ws) => {
     const original = serializeSkillFile({ name: 'demo', description: '演示', body: 'line a\nline b\n' })
     const dir = ws.addSkill({ scope: 'global' }, 'demo', { content: original })
     const filePath = path.join(dir, 'SKILL.md')
     const { instance } = await mountOn(ws)
     await instance.request('skills.refresh')
+    const codeOf = (error: unknown) => (error as { code?: string }).code
+
     const initial = await instance.request('skills.detail', { id: 'global/demo' })
     assert.equal(initial.versions.length, 1)
     assert.equal(initial.versions[0].origin, 'baseline')
+    assert.equal(initial.summary.activeVersionId, initial.versions[0].id)
+    assert.equal(initial.summary.hasDraft, false)
+    assert.equal(initial.draft, null)
     assert.equal(initial.pendingChange, false)
     assert.equal(initial.content, original)
     const v1 = initial.versions[0]
 
-    // Save an edit; the file changes and a new version is appended with the note.
+    // Saving an edit goes to a draft in plugin storage: the active directory stays untouched.
     const edited = original.replace('line b', 'line B\nline c')
-    const saved = await instance.request('skills.save', {
+    const savedDraft = await instance.request('skills.saveDraft', {
       id: 'global/demo',
       baseHash: initial.summary.hash,
       content: edited,
       note: '补充一行'
     })
+    assert.ok(savedDraft.draftHash)
+    assert.equal(fs.readFileSync(filePath, 'utf8'), original)
+    assert.deepEqual(instance.posts[instance.posts.length - 1], {
+      event: 'skills.changed',
+      payload: { reason: 'draft-save' }
+    })
+
+    let detail = await instance.request('skills.detail', { id: 'global/demo' })
+    assert.equal(detail.content, original)
+    assert.equal(detail.summary.hash, initial.summary.hash)
+    assert.equal(detail.summary.hasDraft, true)
+    assert.equal(detail.versions.length, 1)
+    assert.ok(detail.draft)
+    assert.equal(detail.draft?.content, edited)
+    assert.equal(detail.draft?.note, '补充一行')
+    assert.equal(detail.draft?.baseMatchesActive, true)
+    assert.deepEqual(detail.draft?.issues, [])
+    assert.equal(detail.draft?.diff.identical, false)
+    assert.ok((detail.draft?.diff.adds ?? 0) >= 1)
+    assert.match(detail.draft?.diff.unified ?? '', /\+line c/)
+
+    // Risk checks, stale base hashes, empty and unchanged drafts are refused; the stored draft stays.
+    await assert.rejects(
+      instance.request('skills.saveDraft', {
+        id: 'global/demo',
+        baseHash: initial.summary.hash,
+        content: '# no frontmatter\n',
+        note: ''
+      }),
+      (error: unknown) => codeOf(error) === 'invalid_params'
+    )
+    await assert.rejects(
+      instance.request('skills.saveDraft', {
+        id: 'global/demo',
+        baseHash: initial.summary.hash,
+        content: original.replace('line b', 'line B\nrm -rf /\n'),
+        note: ''
+      }),
+      (error: unknown) => codeOf(error) === 'invalid_params'
+    )
+    await assert.rejects(
+      instance.request('skills.saveDraft', {
+        id: 'global/demo',
+        baseHash: 'stale-base-hash',
+        content: `${edited}\nstale`,
+        note: '过期写入'
+      }),
+      (error: unknown) => codeOf(error) === 'conflict'
+    )
+    await assert.rejects(
+      instance.request('skills.saveDraft', {
+        id: 'global/demo',
+        baseHash: initial.summary.hash,
+        content: '   \n',
+        note: ''
+      }),
+      (error: unknown) => codeOf(error) === 'invalid_params'
+    )
+    await assert.rejects(
+      instance.request('skills.saveDraft', {
+        id: 'global/demo',
+        baseHash: initial.summary.hash,
+        content: original,
+        note: ''
+      }),
+      (error: unknown) => codeOf(error) === 'invalid_params'
+    )
+    detail = await instance.request('skills.detail', { id: 'global/demo' })
+    assert.equal(detail.draft?.content, edited)
+    assert.equal(fs.readFileSync(filePath, 'utf8'), original)
+
+    // Publishing writes the draft to the active directory, records a version and clears the draft.
+    const published = await instance.request('skills.publishDraft', { id: 'global/demo', note: '' })
+    assert.ok(published.versionId)
     assert.equal(fs.readFileSync(filePath, 'utf8'), edited)
     assert.deepEqual(instance.posts[instance.posts.length - 1], {
       event: 'skills.changed',
-      payload: { reason: 'save' }
+      payload: { reason: 'publish' }
     })
+    detail = await instance.request('skills.detail', { id: 'global/demo' })
+    assert.equal(detail.content, edited)
+    assert.equal(detail.draft, null)
+    assert.equal(detail.summary.hasDraft, false)
+    assert.equal(detail.versions.length, 2)
+    assert.equal(detail.versions[1].origin, 'publish')
+    assert.equal(detail.versions[1].note, '补充一行')
+    assert.equal(detail.versions[1].id, published.versionId)
+    assert.equal(detail.summary.activeVersionId, published.versionId)
+    await assert.rejects(
+      instance.request('skills.publishDraft', { id: 'global/demo', note: '' }),
+      (error: unknown) => codeOf(error) === 'not_found'
+    )
+
     const diff = await instance.request('history.diff', {
       id: 'global/demo',
       from: v1.id,
-      to: saved.versionId
+      to: published.versionId
     })
     assert.equal(diff.diff.identical, false)
     assert.ok(diff.diff.adds >= 1)
@@ -139,38 +232,16 @@ test('edit, diff, external change detection, annotation and rollback flow', asyn
     assert.match(diff.toLabel, /^v2/)
     assert.match(diff.diff.unified, /\+line c/)
 
-    // Stale base hash is refused without touching the file.
-    await assert.rejects(
-      instance.request('skills.save', {
-        id: 'global/demo',
-        baseHash: v1.hash,
-        content: `${edited}\nstale`,
-        note: '过期写入'
-      }),
-      (error: unknown) => (error as { code?: string }).code === 'conflict'
-    )
-    assert.equal(fs.readFileSync(filePath, 'utf8'), edited)
-
-    // Empty content and unchanged content are refused.
-    await assert.rejects(
-      instance.request('skills.save', {
-        id: 'global/demo',
-        baseHash: saved.versionId ? diff.toHash : '',
-        content: '   \n',
-        note: ''
-      }),
-      (error: unknown) => (error as { code?: string }).code === 'invalid_params'
-    )
-
     // External modification on disk is detected and recorded by refresh.
-    const external = `${original}\nexternal line\n`
+    const external = `${edited}\nexternal line\n`
     fs.writeFileSync(filePath, external, 'utf8')
-    const refreshed = await instance.request('skills.refresh')
+    let refreshed = await instance.request('skills.refresh')
     assert.equal(refreshed.externalRecorded, 1)
-    let detail = await instance.request('skills.detail', { id: 'global/demo' })
+    detail = await instance.request('skills.detail', { id: 'global/demo' })
     assert.equal(detail.versions.length, 3)
     assert.equal(detail.versions[2].origin, 'external')
     assert.equal(detail.summary.changedSinceSnapshot, false)
+    assert.equal(detail.summary.activeVersionId, detail.versions[2].id)
 
     // Another external edit after refresh shows up as a pending diff until recorded.
     const pending = `${external}pending line\n`
@@ -184,12 +255,37 @@ test('edit, diff, external change detection, annotation and rollback flow', asyn
       note: '手动记录盘上内容'
     })
     assert.equal(recorded.version.origin, 'manual')
-    assert.equal(recorded.version.note, '手动记录盘上内容')
     detail = await instance.request('skills.detail', { id: 'global/demo' })
     assert.equal(detail.pendingChange, false)
 
+    // Drafts based on an externally modified active file cannot be published; discarding works.
+    const draftOnPending = await instance.request('skills.saveDraft', {
+      id: 'global/demo',
+      baseHash: detail.summary.hash,
+      content: `${original}\n# draft line\n`,
+      note: '基于 pending'
+    })
+    assert.ok(draftOnPending.draftHash)
+    const changedAfterDraft = `${pending}changed again\n`
+    fs.writeFileSync(filePath, changedAfterDraft, 'utf8')
+    await assert.rejects(
+      instance.request('skills.publishDraft', { id: 'global/demo', note: '' }),
+      (error: unknown) => codeOf(error) === 'conflict'
+    )
+    detail = await instance.request('skills.detail', { id: 'global/demo' })
+    assert.equal(detail.draft?.baseMatchesActive, false)
+    assert.equal(fs.readFileSync(filePath, 'utf8'), changedAfterDraft)
+    await instance.request('skills.discardDraft', { id: 'global/demo' })
+    detail = await instance.request('skills.detail', { id: 'global/demo' })
+    assert.equal(detail.draft, null)
+    assert.equal(detail.summary.hasDraft, false)
+    assert.equal(fs.readFileSync(filePath, 'utf8'), changedAfterDraft)
+
+    refreshed = await instance.request('skills.refresh')
+    assert.equal(refreshed.externalRecorded, 1)
+
     // Roll back to v1 after an unrecorded external change: current content is auto-preserved.
-    const unrecorded = `${pending}unrecorded change\n`
+    const unrecorded = `${changedAfterDraft}unrecorded change\n`
     fs.writeFileSync(filePath, unrecorded, 'utf8')
     const rolled = await instance.request('history.rollback', {
       id: 'global/demo',
@@ -203,9 +299,15 @@ test('edit, diff, external change detection, annotation and rollback flow', asyn
     assert.equal(origins[origins.length - 1], 'rollback')
     assert.equal(origins[origins.length - 2], 'backup')
     assert.equal(detail.versions[detail.versions.length - 2].note, '回退前自动保留当前版本')
+    assert.equal(detail.versions[detail.versions.length - 1].id, rolled.versionId)
+    assert.equal(detail.summary.activeVersionId, rolled.versionId)
     assert.equal(detail.content, original)
-    // The backup version holds the unrecorded content.
-    assert.equal(await instance.request('history.diff', { id: 'global/demo', from: rolled.backupVersionId!, to: v1.id }).then((r) => r.diff.identical), false)
+    assert.equal(
+      await instance
+        .request('history.diff', { id: 'global/demo', from: rolled.backupVersionId!, to: v1.id })
+        .then((response) => response.diff.identical),
+      false
+    )
 
     // Annotate the baseline note.
     const annotated = await instance.request('history.annotate', {
@@ -229,7 +331,7 @@ test('edit, diff, external change detection, annotation and rollback flow', asyn
     // Rolling back to the same content again is refused.
     await assert.rejects(
       instance.request('history.rollback', { id: 'global/demo', versionId: v1.id, note: '' }),
-      (error: unknown) => (error as { code?: string }).code === 'invalid_params'
+      (error: unknown) => codeOf(error) === 'invalid_params'
     )
     assert.deepEqual(instance.refusals, [])
     await instance.deactivate()

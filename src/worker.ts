@@ -5,22 +5,26 @@
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import './protocol'
 import { diffLines } from './core/diff'
+import { buildDraftInfo, loadDraft } from './core/drafts'
 import { errorMessage, SkillPanelError } from './core/errors'
 import {
   createSkill,
   deleteSkill,
+  discardDraftForSkill,
   loadTrash,
+  publishDraftForSkill,
   readProvenance,
   recordSkillVersion,
   restoreTrash,
   rollbackSkill,
-  saveSkill,
+  saveDraftForSkill,
   shareSkill,
   toggleSkill
 } from './core/fsops'
 import {
   annotateVersion,
   appendVersion,
+  findActiveVersionId,
   getVersionContent,
   loadStoredVersions,
   resourcesEqual,
@@ -34,7 +38,14 @@ import { deriveRelations } from './core/relations'
 import { defaultRoots, parseRoots, scanSkills, type ScannedSkill } from './core/scanner'
 import { buildSharingGroups } from './core/sharing'
 import { sha256Text, shortHash } from './core/text'
-import type { Provenance, RefreshResult, RootConfig, SkillDetail, SkillSummary } from './types'
+import type {
+  Provenance,
+  RefreshResult,
+  RootConfig,
+  SkillDetail,
+  SkillSummary,
+  StoredDraft
+} from './types'
 
 /** Storage key a check scenario or test can seed to point the worker at fixture directories. */
 export const ROOTS_STORAGE_KEY = 'sp.config'
@@ -71,9 +82,11 @@ function requireString(value: unknown, field: string): string {
 function toSummary(
   skill: ScannedSkill,
   versions: StoredVersion[],
-  provenance: Provenance | undefined
+  provenance: Provenance | undefined,
+  draft: StoredDraft | null
 ): SkillSummary {
   const latest = versions[versions.length - 1]
+  const activeVersionId = findActiveVersionId(versions, skill.hash)
   return {
     id: skill.id,
     name: skill.name,
@@ -99,6 +112,9 @@ function toSummary(
     changedSinceSnapshot: latest
       ? latest.hash !== skill.hash || !resourcesEqual(latest.resources, skill.resources)
       : true,
+    activeVersionId: activeVersionId ?? undefined,
+    hasDraft: draft !== null,
+    draftUpdatedAt: draft?.updatedAt,
     provenance
   }
 }
@@ -126,7 +142,8 @@ async function buildRefresh(
   for (const skill of scan.skills) {
     const versions = await loadStoredVersions(store, skill.id)
     const provenance = await readProvenance(store, skill.id)
-    skills.push(toSummary(skill, versions, provenance))
+    const draft = await loadDraft(store, skill.id)
+    skills.push(toSummary(skill, versions, provenance, draft))
   }
 
   return {
@@ -155,6 +172,7 @@ async function buildDetail(
   }
   const versions = await loadStoredVersions(store, skill.id)
   const provenance = await readProvenance(store, skill.id)
+  const storedDraft = await loadDraft(store, skill.id)
   const latest = versions[versions.length - 1]
   const pendingChange = Boolean(latest && latest.hash !== skill.hash)
   let pendingDiff = null
@@ -166,10 +184,13 @@ async function buildDetail(
     latest && latest.hash === skill.hash && !resourcesEqual(latest.resources, skill.resources)
   )
   return {
-    summary: toSummary(skill, versions, provenance),
+    summary: toSummary(skill, versions, provenance, storedDraft),
     content: skill.content,
     resources: skill.resources,
     versions: toPublicVersions(versions),
+    draft: storedDraft
+      ? buildDraftInfo(storedDraft, skill.content, skill.hash, skill.dirName)
+      : null,
     provenance,
     pendingChange,
     pendingDiff,
@@ -257,16 +278,44 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   )
 
-  orca.panels.handle('skills.save', async (input) =>
+  orca.panels.handle('skills.saveDraft', async (input) =>
     guard(async () => {
       const id = requireString(input?.id, 'id')
       const baseHash = requireString(input?.baseHash, 'baseHash')
       const content = requireString(input?.content, 'content')
       const note = typeof input?.note === 'string' ? input.note : ''
       const cfg = await config()
-      const result = await saveSkill(cfg, store, { id, baseHash, content, note }, Date.now())
-      changed('save')
-      return { id, versionId: result.version.id }
+      const draft = await saveDraftForSkill(cfg, store, { id, baseHash, content, note }, Date.now())
+      changed('draft-save')
+      return {
+        id,
+        draftHash: sha256Text(draft.content),
+        updatedAt: draft.updatedAt
+      }
+    })
+  )
+
+  orca.panels.handle('skills.publishDraft', async (input) =>
+    guard(async () => {
+      const id = requireString(input?.id, 'id')
+      const note = typeof input?.note === 'string' ? input.note : ''
+      const cfg = await config()
+      const result = await publishDraftForSkill(cfg, store, { id, note }, Date.now())
+      changed('publish')
+      return {
+        id,
+        versionId: result.version.id,
+        backupVersionId: result.backupVersion?.id
+      }
+    })
+  )
+
+  orca.panels.handle('skills.discardDraft', async (input) =>
+    guard(async () => {
+      const id = requireString(input?.id, 'id')
+      await discardDraftForSkill(store, id)
+      changed('draft-discard')
+      return { id }
     })
   )
 

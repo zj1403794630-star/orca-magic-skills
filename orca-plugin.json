@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "orca-skill-panel",
   "name": "Skill Panel",
-  "version": "0.2.0",
-  "description": "技能管理可视化面板：扫描全局与各 bot 私有技能，管理 SKILL.md 与启用状态，记录版本历史与差异，检测跨 bot 共享与漂移，并以关系图展示技能之间的关联。",
+  "version": "0.3.0",
+  "description": "技能管理可视化面板：扫描全局与各 bot 私有技能，支持草稿/发布隔离（编辑只进草稿，发布后才写入生效目录且仅对新会话生效）、版本快照与风险检查、跨 bot 共享检测，以及技能关联关系图。",
   "engines": {
     "orca": ">=1.4.248"
   },

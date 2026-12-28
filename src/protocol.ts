@@ -29,10 +29,18 @@ declare module 'orca' {
       }
       output: { id: string }
     }
-    'skills.save': {
+    /** Stores an edit as a draft in plugin storage only (the active directory is untouched). */
+    'skills.saveDraft': {
       input: { id: string; baseHash: string; content: string; note: string }
-      output: { id: string; versionId: string }
+      output: { id: string; draftHash: string; updatedAt: number }
     }
+    /** Publishes the stored draft into the active directory (snapshots the current version first). */
+    'skills.publishDraft': {
+      input: { id: string; note: string }
+      output: { id: string; versionId: string; backupVersionId?: string }
+    }
+    /** Discards the stored draft without touching the active directory. */
+    'skills.discardDraft': { input: { id: string }; output: { id: string } }
     'skills.setEnabled': {
       input: { id: string; enabled: boolean }
       output: { id: string; enabled: boolean }

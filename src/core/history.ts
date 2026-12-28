@@ -1,6 +1,6 @@
-import type { DiffResult, SkillResource, VersionOrigin, VersionSummary } from '../types'
-import { diffLines } from './diff'
+import type { SkillResource, StoredDraft, VersionOrigin, VersionSummary } from '../types'
 import { SkillPanelError } from './errors'
+import { analyzeSkillContent, blockingIssues } from './risk'
 import { byteLength, sha256Text, shortHash } from './text'
 
 /** The slice of `orca.storage` (or an in-memory double) the history keeps its snapshots in. */
@@ -216,39 +216,62 @@ export async function annotateVersion(
   return updated
 }
 
-export type CommitSaveInput = {
+/** Newest recorded version whose SKILL.md hash equals the active directory's content. */
+export function findActiveVersionId(
+  versions: { id: string; hash: string }[],
+  activeHash: string
+): string | null {
+  for (let i = versions.length - 1; i >= 0; i--) {
+    if (versions[i].hash === activeHash) return versions[i].id
+  }
+  return null
+}
+
+export type CommitPublishInput = {
   store: StoreLike
   skillId: string
-  /** Hash the person saw when they started editing. */
-  baseHash: string
+  dirName: string
+  /** The draft about to become the active SKILL.md. */
+  draft: StoredDraft
+  /** Live active file content right now (the file publishing will replace). */
   currentDiskContent: string
   currentDiskResources: SkillResource[]
-  newContent: string
-  /** Resource manifest after the save; defaults to the current manifest (SKILL.md-only edit). */
-  newResources?: SkillResource[]
   note: string
   at: number
   write: (content: string) => void | Promise<void>
 }
 
-export type CommitSaveResult = {
+export type CommitPublishResult = {
   version: StoredVersion
   backupVersion?: StoredVersion
   versions: StoredVersion[]
 }
 
-export async function commitSave(input: CommitSaveInput): Promise<CommitSaveResult> {
-  const currentHash = sha256Text(input.currentDiskContent)
-  if (currentHash !== input.baseHash) {
+/**
+ * Publishes a draft into the active directory: validates risk checks and that the active file
+ * is still the draft's base, snapshots the current active version if it is not recorded yet,
+ * writes the draft content and records the publish as a version.
+ */
+export async function commitPublish(input: CommitPublishInput): Promise<CommitPublishResult> {
+  const errors = blockingIssues(analyzeSkillContent(input.draft.content, { dirName: input.dirName }))
+  if (errors.length > 0) {
     throw new SkillPanelError(
-      'conflict',
-      '磁盘上的 SKILL.md 在查看后已被外部修改，已拒绝覆盖；请刷新内容后重试。'
+      'invalid_params',
+      `草稿未通过风险检查：${errors.map((issue) => issue.message).join('；')}`
     )
   }
-  const newHash = sha256Text(input.newContent)
-  if (newHash === currentHash) {
-    throw new SkillPanelError('invalid_params', '内容没有变化，无需保存。')
+  const currentHash = sha256Text(input.currentDiskContent)
+  if (input.draft.baseHash !== currentHash) {
+    throw new SkillPanelError(
+      'conflict',
+      '生效目录中的 SKILL.md 在草稿保存后已被修改，已拒绝发布；请刷新后基于最新内容重新保存草稿或丢弃草稿。'
+    )
   }
+  const newHash = sha256Text(input.draft.content)
+  if (newHash === currentHash) {
+    throw new SkillPanelError('invalid_params', '草稿内容与当前生效内容相同，无需发布。')
+  }
+
   let versions = await loadStoredVersions(input.store, input.skillId)
   let backupVersion: StoredVersion | undefined
   const last = versions[versions.length - 1]
@@ -257,20 +280,20 @@ export async function commitSave(input: CommitSaveInput): Promise<CommitSaveResu
       content: input.currentDiskContent,
       hash: currentHash,
       resources: input.currentDiskResources,
-      origin: last ? 'external' : 'baseline',
-      note: last ? '保存前检测到外部修改，已自动保留当前版本' : '保存前自动保留当前版本（基线）',
+      origin: last ? 'backup' : 'baseline',
+      note: '发布前自动快照当前生效版本',
       at: input.at,
       existing: versions
     })
     versions = [...versions, backupVersion]
   }
-  await input.write(input.newContent)
+  await input.write(input.draft.content)
   const version = await appendVersion(input.store, input.skillId, {
-    content: input.newContent,
+    content: input.draft.content,
     hash: newHash,
-    resources: input.newResources ?? input.currentDiskResources,
-    origin: 'edit',
-    note: input.note.trim() || '编辑保存',
+    resources: input.currentDiskResources,
+    origin: 'publish',
+    note: input.note.trim() || input.draft.note.trim() || '发布草稿',
     at: input.at,
     existing: versions
   })
@@ -376,8 +399,4 @@ export async function recordCurrentVersion(input: RecordCurrentInput): Promise<S
     at: input.at,
     existing: versions
   })
-}
-
-export function diffVersionContents(oldContent: string, newContent: string): DiffResult {
-  return diffLines(oldContent, newContent)
 }

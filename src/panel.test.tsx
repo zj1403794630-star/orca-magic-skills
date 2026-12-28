@@ -3,6 +3,7 @@ import { assert, mockHost, mount, test } from 'orca/testing'
 import * as panel from './panel'
 import type {
   DiffResponse,
+  DraftInfo,
   RefreshResult,
   Relation,
   SharingGroup,
@@ -43,6 +44,28 @@ function summary(overrides: Partial<SkillSummary> & { id: string; name: string }
     resourceCount: 0,
     versionCount: 1,
     changedSinceSnapshot: false,
+    hasDraft: false,
+    ...overrides
+  }
+}
+
+function emptyDraft(overrides: Partial<DraftInfo> = {}): DraftInfo {
+  return {
+    content: '---\nname: demo\ndescription: x\n---\n\nbody\n',
+    note: '',
+    baseHash: 'base-hash',
+    updatedAt: 1_700_000_500_000,
+    hash: 'draft-hash',
+    issues: [],
+    diff: {
+      identical: false,
+      adds: 1,
+      dels: 0,
+      unified: '@@ -1,3 +1,4 @@\n # demo\n+草稿新增\n',
+      truncated: false,
+      lines: []
+    },
+    baseMatchesActive: true,
     ...overrides
   }
 }
@@ -66,6 +89,7 @@ function createBackend() {
       versionCount: 2,
       latestVersionId: 'v2-bbbb',
       latestVersionAt: 1_700_000_100_000,
+      activeVersionId: 'v2-bbbb',
       mtimeMs: 1_700_000_100_000
     }),
     summary({
@@ -73,6 +97,7 @@ function createBackend() {
       name: 'thcli-shared',
       description: '公共执行协议',
       resourceCount: 1,
+      activeVersionId: 'v1-aaaa',
       mtimeMs: 1_700_000_050_000
     }),
     summary({
@@ -87,7 +112,8 @@ function createBackend() {
       filePath: 'C:/fake/bots/bot-1/skills/local-a/SKILL.md',
       realDirPath: 'C:/fake/bots/bot-1/skills/local-a',
       hash: 'hash-local-a',
-      resourceCount: 1
+      resourceCount: 1,
+      activeVersionId: 'v1-aaaa'
     }),
     summary({
       id: 'bot/bot-1/local-b',
@@ -100,7 +126,8 @@ function createBackend() {
       dirPath: 'C:/fake/bots/bot-1/skills/local-b',
       filePath: 'C:/fake/bots/bot-1/skills/local-b/SKILL.md',
       realDirPath: 'C:/fake/bots/bot-1/skills/local-b',
-      hash: 'hash-local-b'
+      hash: 'hash-local-b',
+      activeVersionId: 'v1-aaaa'
     }),
     summary({
       id: 'bot/bot-1/thcli-overview',
@@ -113,7 +140,8 @@ function createBackend() {
       dirPath: 'C:/fake/bots/bot-1/skills/thcli-overview',
       filePath: 'C:/fake/bots/bot-1/skills/thcli-overview/SKILL.md',
       realDirPath: 'C:/fake/bots/bot-1/skills/thcli-overview',
-      hash: 'hash-overview-drift'
+      hash: 'hash-overview-drift',
+      activeVersionId: 'v1-aaaa'
     })
   ]
 
@@ -127,6 +155,7 @@ function createBackend() {
           ? [{ path: 'scripts/common.sh', size: 20, hash: 'sha-common-resource' }]
           : [],
       versions: [version('v1-aaaa', skill.hash, 'baseline', '首次扫描：基线快照', 1_700_000_000_000)],
+      draft: null,
       pendingChange: false,
       pendingDiff: null,
       pendingResourcesChanged: false
@@ -134,9 +163,10 @@ function createBackend() {
   }
   details['global/thcli-overview'] = {
     summary: clone(skills[0]),
-    content: '# thcli-overview\n\n请先阅读 thcli-shared 的公共协议。\n',
+    content: '---\nname: thcli-overview\ndescription: 总览与导航\n---\n\n# thcli-overview\n\n请先阅读 thcli-shared 的公共协议。\n',
     resources: [],
     versions: clone(overviewVersions),
+    draft: null,
     pendingChange: true,
     pendingDiff: {
       identical: false,
@@ -239,6 +269,20 @@ function createBackend() {
     externalRecorded: 0
   }
 
+  const syncSummaryFromDetail = (id: string) => {
+    const detail = details[id]
+    const row = state.skills.find((skill) => skill.id === id)
+    if (!row || !detail) return
+    row.hash = detail.summary.hash
+    row.versionCount = detail.summary.versionCount
+    row.latestVersionId = detail.summary.latestVersionId
+    row.latestVersionAt = detail.summary.latestVersionAt
+    row.activeVersionId = detail.summary.activeVersionId
+    row.hasDraft = detail.summary.hasDraft
+    row.draftUpdatedAt = detail.summary.draftUpdatedAt
+  }
+
+  let draftCounter = 0
   const handlers = {
     'skills.refresh': () => {
       calls.push({ name: 'skills.refresh', input: undefined })
@@ -250,30 +294,59 @@ function createBackend() {
       if (!detail) throw new Error(`找不到技能 ${input.id}`)
       return clone(detail)
     },
-    'skills.save': (input: { id: string; baseHash: string; content: string; note: string }) => {
-      calls.push({ name: 'skills.save', input: clone(input) })
+    'skills.saveDraft': (input: { id: string; baseHash: string; content: string; note: string }) => {
+      calls.push({ name: 'skills.saveDraft', input: clone(input) })
       const detail = details[input.id]
-      const created = version(
-        'v3-cccc',
-        `hash-saved-${detail.versions.length + 1}`,
-        'edit',
-        input.note || '编辑保存',
-        1_700_000_300_000
+      draftCounter++
+      const draft = emptyDraft({
+        content: input.content,
+        note: input.note,
+        baseHash: input.baseHash,
+        updatedAt: 1_700_000_500_000 + draftCounter,
+        hash: `draft-hash-${draftCounter}`,
+        baseMatchesActive: input.baseHash === detail.summary.hash
+      })
+      detail.draft = draft
+      detail.summary.hasDraft = true
+      detail.summary.draftUpdatedAt = draft.updatedAt
+      syncSummaryFromDetail(input.id)
+      return { id: input.id, draftHash: draft.hash, updatedAt: draft.updatedAt }
+    },
+    'skills.publishDraft': (input: { id: string; note: string }) => {
+      calls.push({ name: 'skills.publishDraft', input: clone(input) })
+      const detail = details[input.id]
+      const draft = detail.draft
+      if (!draft) throw new Error('该技能当前没有草稿')
+      const published = version(
+        `v${detail.versions.length + 1}-publish`,
+        draft.hash,
+        'publish',
+        input.note.trim() || draft.note.trim() || '发布草稿',
+        1_700_000_600_000
       )
-      detail.versions.push(created)
-      detail.content = input.content
-      detail.summary.hash = created.hash
-      detail.summary.versionCount = detail.versions.length
-      detail.summary.latestVersionId = created.id
+      detail.versions.push(published)
+      detail.content = draft.content
+      detail.draft = null
       detail.pendingChange = false
       detail.pendingDiff = null
-      const row = state.skills.find((skill) => skill.id === input.id)
-      if (row) {
-        row.hash = created.hash
-        row.versionCount = detail.versions.length
-        row.latestVersionId = created.id
-      }
-      return { id: input.id, versionId: created.id }
+      detail.summary.hash = draft.hash
+      detail.summary.versionCount = detail.versions.length
+      detail.summary.latestVersionId = published.id
+      detail.summary.latestVersionAt = published.at
+      detail.summary.activeVersionId = published.id
+      detail.summary.hasDraft = false
+      detail.summary.draftUpdatedAt = undefined
+      syncSummaryFromDetail(input.id)
+      return { id: input.id, versionId: published.id }
+    },
+    'skills.discardDraft': (input: { id: string }) => {
+      calls.push({ name: 'skills.discardDraft', input: clone(input) })
+      const detail = details[input.id]
+      detail.draft = null
+      detail.summary.hasDraft = false
+      detail.summary.draftUpdatedAt = undefined
+      syncSummaryFromDetail(input.id)
+      return { id: input.id }
     },
     'skills.setEnabled': (input: { id: string; enabled: boolean }) => {
       calls.push({ name: 'skills.setEnabled', input: clone(input) })
@@ -341,22 +414,38 @@ async function mountPanel() {
   const host = mockHost({ requests: backend.handlers })
   const view = await mount(panel, { host })
   await view.settled()
-  return { backend, host, view }
+  return { view, backend }
 }
 
-test('loads the skill list, auto-selects the first skill and switches tabs', async () => {
+const VALID_EDIT = `---
+name: thcli-overview
+description: 总览与导航（修订）
+---
+
+# thcli-overview
+
+请先阅读 thcli-shared 的公共协议。
+新增内容。
+`
+
+test('loads the skill list, shows active/draft state, and switches tabs', async () => {
   const { view, backend } = await mountPanel()
 
   assert.ok(view.find({ text: /5 个技能/ }))
   assert.equal(view.findAll({ type: 'ListItem' }).length, 5)
   assert.ok(view.find({ text: /SKILL\.md 内容/ }))
   assert.ok(view.find({ text: /技能详情/ }))
+  assert.ok(view.find({ text: /当前生效版本：/ }))
+  assert.ok(view.find({ text: /草稿：无/ }))
   assert.equal(backend.calls[0].name, 'skills.refresh')
-  assert.ok(backend.calls.some((call) => call.name === 'skills.detail' && (call.input as { id: string }).id === 'global/thcli-overview'))
+  assert.ok(
+    backend.calls.some(
+      (call) => call.name === 'skills.detail' && (call.input as { id: string }).id === 'global/thcli-overview'
+    )
+  )
 
   await view.select({ type: 'Tabs' }, 'sharing')
   assert.ok(view.find({ text: /内容漂移/ }))
-  assert.ok(view.find({ text: /thcli-overview/ }))
   assert.ok(view.find({ text: /处安装/ }))
 
   await view.select({ type: 'Tabs' }, 'graph')
@@ -369,29 +458,119 @@ test('loads the skill list, auto-selects the first skill and switches tabs', asy
   await view.unmount()
 })
 
-test('edit flow requires the confirmation step before saving', async () => {
+test('editing saves a draft only after confirmation, then publishing needs a second confirmation with risk and diff preview', async () => {
   const { view, backend } = await mountPanel()
 
-  await view.press({ text: '编辑' })
-  await view.type({ label: 'SKILL.md 内容（编辑）' }, '# thcli-overview\n\n新的内容。\n', { replace: true })
+  await view.press({ text: '编辑草稿' })
+  await view.type({ label: 'SKILL.md 内容（草稿编辑）' }, VALID_EDIT, { replace: true })
   await view.type({ label: '变更说明' }, '测试保存')
-  await view.press({ text: '保存修改' })
+  assert.ok(view.find({ text: /风险检查通过/ }))
 
-  assert.equal(backend.calls.some((call) => call.name === 'skills.save'), false)
+  await view.press({ text: '保存草稿' })
+  assert.equal(backend.calls.some((call) => call.name === 'skills.saveDraft'), false)
   assert.ok(view.find({ text: /确认操作/ }))
-  assert.ok(view.find({ text: /将写入「thcli-overview」的 SKILL\.md/ }))
+  assert.ok(view.find({ text: /只写入插件存储/ }))
+  assert.ok(view.find({ text: /不修改生效目录/ }))
 
   await view.press({ text: '确认执行' })
-  const saves = backend.calls.filter((call) => call.name === 'skills.save')
+  const saves = backend.calls.filter((call) => call.name === 'skills.saveDraft')
   assert.equal(saves.length, 1)
   assert.deepEqual(saves[0].input, {
     id: 'global/thcli-overview',
     baseHash: 'hash-overview-v2',
-    content: '# thcli-overview\n\n新的内容。\n',
+    content: VALID_EDIT,
     note: '测试保存'
   })
   await view.settled()
-  assert.ok(view.find({ text: /已保存/ }))
+  assert.ok(view.find({ text: /草稿已保存/ }))
+  // Draft card appears; active version is still v2.
+  assert.ok(view.find({ text: /未发布草稿（待生效）/ }))
+  assert.ok(view.find({ text: /当前生效版本：/ }))
+  assert.ok(view.find({ text: /草稿与当前生效内容差异/ }))
+
+  await view.press({ text: '发布草稿' })
+  assert.equal(backend.calls.some((call) => call.name === 'skills.publishDraft'), false)
+  assert.ok(view.find({ text: /确认操作/ }))
+  assert.ok(view.find({ text: /发布前风险检查/ }))
+  const preview = view.find({ type: 'CodeView' })
+  assert.ok(preview)
+  assert.match(String(preview?.props.label ?? ''), /发布前差异预览/)
+  assert.match(String(preview?.props.code ?? ''), /\+草稿新增/)
+  assert.ok(view.find({ text: /发布只对新会话生效/ }))
+
+  await view.press({ text: '确认执行' })
+  const publishes = backend.calls.filter((call) => call.name === 'skills.publishDraft')
+  assert.equal(publishes.length, 1)
+  assert.deepEqual(publishes[0].input, { id: 'global/thcli-overview', note: '测试保存' })
+  await view.settled()
+  assert.ok(view.find({ text: /已发布到生效目录/ }))
+  assert.ok(view.find({ text: /发布只对新会话生效/ }))
+  assert.equal(view.find({ text: /未发布草稿（待生效）/ }), null)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('live risk checks block saving a draft and cancel leaves no draft', async () => {
+  const { view, backend } = await mountPanel()
+
+  await view.press({ text: '编辑草稿' })
+  await view.type({ label: 'SKILL.md 内容（草稿编辑）' }, '# 没有 frontmatter 的内容\n', { replace: true })
+  assert.ok(view.find({ text: /缺少有效的 YAML frontmatter/ }))
+
+  await view.press({ text: '保存草稿' })
+  assert.equal(view.find({ text: /确认操作/ }), null)
+  assert.ok(view.find({ text: /未通过风险检查/ }))
+  assert.equal(backend.calls.some((call) => call.name === 'skills.saveDraft'), false)
+
+  await view.type({ label: 'SKILL.md 内容（草稿编辑）' }, VALID_EDIT, { replace: true })
+  await view.press({ text: '保存草稿' })
+  assert.ok(view.find({ text: /确认操作/ }))
+  await view.press({ text: '取消' })
+  assert.equal(view.find({ text: /确认操作/ }), null)
+  assert.equal(backend.calls.some((call) => call.name === 'skills.saveDraft'), false)
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('a draft with blocking risk cannot be published and can be discarded after confirmation', async () => {
+  const { view, backend } = await mountPanel()
+  const detail = backend.details['global/thcli-shared']
+  detail.draft = emptyDraft({
+    content: '---\nname: thcli-shared\ndescription: x\n---\n\nrm -rf /\n',
+    note: '危险改动',
+    baseHash: detail.summary.hash,
+    hash: 'draft-danger',
+    issues: [
+      {
+        level: 'error',
+        code: 'destructive-rm-root',
+        message: '检测到删除根目录/家目录/系统目录的危险命令（rm -rf ...）。'
+      }
+    ]
+  })
+  detail.summary.hasDraft = true
+  backend.state.skills[1].hasDraft = true
+
+  const items = view.findAll({ type: 'ListItem' })
+  await view.press(items[1])
+  await view.settled()
+
+  assert.ok(view.find({ text: /未发布草稿（待生效）/ }))
+  assert.ok(view.find({ text: /检测到删除根目录/ }))
+  assert.ok(view.find({ text: /1 项阻断/ }))
+  const publishButton = view.find({ text: '发布草稿' })
+  assert.ok(publishButton)
+  assert.equal(publishButton?.disabled, true)
+
+  await view.press({ text: '丢弃草稿' })
+  assert.ok(view.find({ text: /确认操作/ }))
+  assert.equal(backend.calls.some((call) => call.name === 'skills.discardDraft'), false)
+  await view.press({ text: '确认执行' })
+  await view.settled()
+  assert.equal(backend.calls.filter((call) => call.name === 'skills.discardDraft').length, 1)
+  assert.ok(view.find({ text: /已丢弃/ }))
+  assert.equal(view.find({ text: /未发布草稿（待生效）/ }), null)
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })
@@ -414,7 +593,6 @@ test('delete and disable need confirmation; cancel performs no request', async (
   assert.deepEqual(deletes[0].input, { id: 'global/thcli-overview' })
   assert.ok(view.find({ text: /已移入回收站/ }))
 
-  // Select another skill and disable it through the confirmation flow.
   const items = view.findAll({ type: 'ListItem' })
   await view.press(items[1])
   await view.settled()
@@ -439,6 +617,7 @@ test('history tab shows pending change, diffs versions and rolls back with backu
   assert.ok(view.find({ text: /检测到未记录的修改/ }))
   assert.ok(view.find({ text: /版本时间线/ }))
   assert.ok(view.find({ text: /补充说明/ }))
+  assert.ok(view.find({ text: /当前生效版本/ }))
 
   await view.press({ text: '显示差异' })
   await view.settled()
