@@ -84,7 +84,7 @@ export async function loadVersionSnapshot(
   const versions = await loadStoredVersions(store, skillId)
   const version = versions.find((item) => item.id === versionId)
   if (!version) throw new SkillPanelError('not_found', `找不到版本 ${versionId}`)
-  const contents = await loadBlobsForFiles(store, version.files)
+  const contents = await loadBlobsForFiles(store.blobs, version.files)
   return {
     version,
     snapshot: { files: version.files, treeHash: version.treeHash, contents }
@@ -147,7 +147,7 @@ export async function appendVersion(
     fileCount: files.length,
     files
   }
-  await storeBlobsForFiles(store, files, input.contents)
+  await storeBlobsForFiles(store.blobs, files, input.contents)
   await store.set(versionsStorageKey(skillId), [...versions, version])
   return version
 }
@@ -351,7 +351,7 @@ export async function commitRollback(input: CommitRollbackInput): Promise<Commit
   const targetIndex = versions.findIndex((version) => version.id === input.versionId)
   if (targetIndex === -1) throw new SkillPanelError('not_found', `找不到版本 ${input.versionId}`)
   const target = versions[targetIndex]
-  const targetContents = await loadBlobsForFiles(input.store, target.files)
+  const targetContents = await loadBlobsForFiles(input.store.blobs, target.files)
   const targetSnapshot: TreeSnapshot = {
     files: target.files,
     treeHash: target.treeHash,

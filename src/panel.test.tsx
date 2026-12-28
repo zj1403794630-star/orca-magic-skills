@@ -1,17 +1,26 @@
 // `orca plugin test .` runs this in Node with the same runtime and checks Orca uses.
-import { assert, mockHost, mount, test } from 'orca/testing'
+import { assert, hostError, mockHost, mount, test } from 'orca/testing'
 import * as panel from './panel'
 import type {
   CreateProposalInput,
   DiffResponse,
+  DiffResult,
+  FileChange,
+  FileContentChunk,
+  PendingDiffPage,
   ProposalKind,
-  ProposalPreview,
-  ProposalSummary,
+  ProposalListItem,
+  ProposalPreviewPage,
+  ProposalPreviewSummary,
   RefreshResult,
   Relation,
+  ResourcePage,
   SharingGroup,
   SkillDetail,
+  SkillResource,
   SkillSummary,
+  TrashEntry,
+  VersionPage,
   VersionSummary
 } from './types'
 
@@ -54,13 +63,20 @@ function summary(overrides: Partial<SkillSummary> & { id: string; name: string }
   }
 }
 
-const EDIT_DIFF = {
+const EDIT_DIFF: DiffResult = {
   identical: false,
   adds: 1,
   dels: 0,
   unified: '@@ -1,3 +1,4 @@\n # demo\n+草稿新增\n',
-  truncated: false,
-  lines: []
+  truncated: false
+}
+
+const PENDING_DIFF: DiffResult = {
+  identical: false,
+  adds: 1,
+  dels: 0,
+  unified: '@@ -1,3 +1,4 @@\n # thcli-overview\n \n 请先阅读 thcli-shared 的公共协议。\n+外部新增的一行\n',
+  truncated: false
 }
 
 const VALID_EDIT = `---
@@ -74,24 +90,44 @@ description: 总览与导航（修订）
 新增内容。
 `
 
+const ZERO_STATS = { added: 0, modified: 0, removed: 0 }
+
+type StoredProposal = {
+  id: string
+  createdAt: number
+  note: string
+  input: CreateProposalInput
+  preview: {
+    summary: ProposalPreviewSummary
+    fileChanges: FileChange[]
+    skillDiff: DiffResult | null
+    contentPreview?: string
+  }
+}
+
 function createBackend() {
   const calls: { name: string; input: unknown }[] = []
   const bots = [
     { id: 'bot-1', name: '开发主管', skillsDir: 'C:/fake/bots/bot-1/skills', hasSkillsDir: true },
     { id: 'bot-2', name: '调研员', skillsDir: 'C:/fake/bots/bot-2/skills', hasSkillsDir: false }
   ]
-  const overviewVersions = [
-    version('v1-aaaa', 'hash-overview-v1', 'baseline', '首次扫描：基线快照', 1_700_000_000_000, 'tree-overview-v1'),
-    version(
-      'v2-bbbb',
-      'hash-overview-v2',
-      'edit',
-      '补充说明',
-      1_700_000_100_000,
-      'tree-global/thcli-overview'
-    )
-  ]
-  const skills: SkillSummary[] = [
+  const overviewV2 = version(
+    'v2-bbbb',
+    'hash-overview-v2',
+    'edit',
+    '补充说明',
+    1_700_000_100_000,
+    'tree-global/thcli-overview'
+  )
+  const overviewV1 = version(
+    'v1-aaaa',
+    'hash-overview-v1',
+    'baseline',
+    '首次扫描：基线快照',
+    1_700_000_000_000,
+    'tree-overview-v1'
+  )
+  const skillList: SkillSummary[] = [
     summary({
       id: 'global/thcli-overview',
       name: 'thcli-overview',
@@ -101,6 +137,7 @@ function createBackend() {
       latestVersionId: 'v2-bbbb',
       latestVersionAt: 1_700_000_100_000,
       activeVersionId: 'v2-bbbb',
+      activeVersionNumber: 2,
       resourceCount: 1,
       mtimeMs: 1_700_000_100_000
     }),
@@ -109,7 +146,8 @@ function createBackend() {
       name: 'thcli-shared',
       description: '公共执行协议',
       resourceCount: 1,
-      activeVersionId: 'v1-aaaa',
+      activeVersionId: 'v1-shared',
+      activeVersionNumber: 1,
       mtimeMs: 1_700_000_050_000
     }),
     summary({
@@ -125,7 +163,8 @@ function createBackend() {
       realDirPath: 'C:/fake/bots/bot-1/skills/local-a',
       hash: 'hash-local-a',
       resourceCount: 1,
-      activeVersionId: 'v1-aaaa'
+      activeVersionId: 'v1-local-a',
+      activeVersionNumber: 1
     }),
     summary({
       id: 'bot/bot-1/local-b',
@@ -139,7 +178,8 @@ function createBackend() {
       filePath: 'C:/fake/bots/bot-1/skills/local-b/SKILL.md',
       realDirPath: 'C:/fake/bots/bot-1/skills/local-b',
       hash: 'hash-local-b',
-      activeVersionId: 'v1-aaaa'
+      activeVersionId: 'v1-local-b',
+      activeVersionNumber: 1
     }),
     summary({
       id: 'bot/bot-1/thcli-overview',
@@ -153,7 +193,8 @@ function createBackend() {
       filePath: 'C:/fake/bots/bot-1/skills/thcli-overview/SKILL.md',
       realDirPath: 'C:/fake/bots/bot-1/skills/thcli-overview',
       hash: 'hash-overview-drift',
-      activeVersionId: 'v1-aaaa'
+      activeVersionId: 'v1-drift',
+      activeVersionNumber: 1
     }),
     summary({
       id: 'global/old-skill',
@@ -166,7 +207,8 @@ function createBackend() {
       realDirPath: 'C:/fake/skills-disabled/old-skill',
       hash: 'hash-old-skill',
       treeHash: 'tree-old-skill',
-      activeVersionId: 'v1-aaaa'
+      activeVersionId: 'v1-old-skill',
+      activeVersionNumber: 1
     }),
     summary({
       id: 'bot/bot-1/legacy-skill',
@@ -182,62 +224,61 @@ function createBackend() {
       realDirPath: 'C:/fake/bots/bot-1/skills/legacy-skill',
       hash: 'hash-legacy',
       treeHash: 'tree-legacy',
-      activeVersionId: 'v1-aaaa'
+      activeVersionId: 'v1-legacy',
+      activeVersionNumber: 1
     })
   ]
 
-  const details: Record<string, SkillDetail> = {}
-  for (const skill of skills) {
-    details[skill.id] = {
-      summary: clone(skill),
-      content: `---\nname: ${skill.name}\ndescription: ${skill.description}\n---\n\n# ${skill.name}\n\n${skill.description}\n`,
-      resources:
-        skill.resourceCount > 0
-          ? [{ path: 'scripts/common.sh', size: 20, hash: 'sha-common-resource', encoding: 'utf8' }]
-          : [],
-      versions: [
-        version('v1-aaaa', skill.hash, 'baseline', '首次扫描：基线快照', 1_700_000_000_000, skill.treeHash)
-      ],
-      pendingChange: false,
-      pendingDiff: null,
-      pendingFileChanges: [],
-      pendingResourcesChanged: false
+  const contents: Record<string, string> = {}
+  const resources: Record<string, SkillResource[]> = {}
+  for (const skill of skillList) {
+    contents[skill.id] =
+      skill.id === 'global/thcli-overview'
+        ? '---\nname: thcli-overview\ndescription: 总览与导航\n---\n\n# thcli-overview\n\n请先阅读 thcli-shared 的公共协议。\n'
+        : `---\nname: ${skill.name}\ndescription: ${skill.description}\n---\n\n# ${skill.name}\n\n${skill.description}\n`
+    resources[skill.id] =
+      skill.resourceCount > 0
+        ? [{ path: 'scripts/common.sh', size: 20, hash: 'sha-common-resource', encoding: 'utf8' }]
+        : []
+  }
+
+  const versionsById: Record<string, VersionSummary[]> = {}
+  for (const skill of skillList) {
+    if (skill.id === 'global/thcli-overview') {
+      versionsById[skill.id] = [overviewV2, overviewV1]
+    } else {
+      versionsById[skill.id] = [
+        version(
+          `v1-${skill.name}`,
+          skill.hash,
+          'baseline',
+          '首次扫描：基线快照',
+          1_700_000_000_000,
+          skill.treeHash
+        )
+      ]
     }
   }
-  details['global/thcli-overview'] = {
-    summary: clone(skills[0]),
-    content:
-      '---\nname: thcli-overview\ndescription: 总览与导航\n---\n\n# thcli-overview\n\n请先阅读 thcli-shared 的公共协议。\n',
-    resources: [],
-    versions: clone(overviewVersions),
-    pendingChange: true,
-    pendingDiff: {
-      identical: false,
-      adds: 1,
-      dels: 0,
-      unified: '@@ -1,3 +1,4 @@\n # thcli-overview\n \n 请先阅读 thcli-shared 的公共协议。\n+外部新增的一行\n',
-      truncated: false,
-      lines: []
-    },
-    pendingFileChanges: [
-      {
-        path: 'SKILL.md',
-        type: 'modified',
-        oldHash: 'hash-overview-v2',
-        newHash: 'hash-overview-pending',
-        oldSize: 120,
-        newSize: 140,
-        diff: {
-          identical: false,
-          adds: 1,
-          dels: 0,
-          unified: '@@ -1,3 +1,4 @@\n # thcli-overview\n \n 请先阅读 thcli-shared 的公共协议。\n+外部新增的一行\n',
-          truncated: false,
-          lines: []
+
+  const pendings: Record<
+    string,
+    { diff: DiffResult | null; fileChanges: FileChange[]; pendingResourcesChanged: boolean }
+  > = {
+    'global/thcli-overview': {
+      diff: PENDING_DIFF,
+      fileChanges: [
+        {
+          path: 'SKILL.md',
+          type: 'modified',
+          oldHash: 'hash-overview-v2',
+          newHash: 'hash-overview-pending',
+          oldSize: 120,
+          newSize: 140,
+          diffOmitted: true
         }
-      }
-    ],
-    pendingResourcesChanged: false
+      ],
+      pendingResourcesChanged: false
+    }
   }
 
   const relations: Relation[] = [
@@ -317,46 +358,33 @@ function createBackend() {
     }
   ]
 
-  const state: RefreshResult = {
-    skills,
-    bots,
-    proposals: [],
-    sharing,
-    relations,
-    trash: [],
-    warnings: [],
-    scannedAt: 1_700_000_200_000,
-    roots: { botsDir: 'C:/fake/bots', globalSkillsDir: 'C:/fake/skills' },
-    baselineCreated: 0,
-    externalRecorded: 0
-  }
-
-  const proposals: ProposalSummary[] = []
+  const trash: TrashEntry[] = []
+  const proposalStore: StoredProposal[] = []
   let proposalCounter = 0
 
-  const skillName = (id: string) => state.skills.find((skill) => skill.id === id)?.name ?? id
-  const proposalTarget = (proposal: ProposalSummary): string | null => {
-    if (proposal.kind === 'share') return proposal.sourceId
-    if (proposal.kind === 'create') return null
-    return proposal.skillId
+  const skillName = (id: string) => skillList.find((skill) => skill.id === id)?.name ?? id
+
+  const proposalTargetId = (input: CreateProposalInput): string | null => {
+    if (input.kind === 'share') return input.sourceId
+    if (input.kind === 'create' || input.kind === 'restore') return null
+    return input.skillId
   }
 
-  function previewFor(input: CreateProposalInput): ProposalPreview {
-    const base = {
-      details: [] as string[],
-      issues: [] as ProposalPreview['issues'],
-      blocking: false,
-      fileChanges: [] as ProposalPreview['fileChanges'],
-      diff: null as ProposalPreview['diff'],
-      stale: false,
-      valid: true
-    }
+  function previewFor(input: CreateProposalInput): StoredProposal['preview'] {
     if (input.kind === 'edit') {
       return {
-        ...base,
-        title: `编辑技能：${skillName(input.skillId)}（SKILL.md）`,
-        description: '修改 SKILL.md；发布前自动快照当前整目录，发布只对新会话生效。',
-        details: ['目标文件：C:/fake/SKILL.md'],
+        summary: {
+          title: `编辑技能：${skillName(input.skillId)}（SKILL.md）`,
+          description: '修改 SKILL.md；发布前自动快照当前整目录，发布只对新会话生效。',
+          details: ['目标文件：C:/fake/SKILL.md'],
+          issues: [],
+          blocking: false,
+          stale: false,
+          valid: true,
+          fileStats: { added: 0, modified: 1, removed: 0 },
+          hasFileChanges: true,
+          hasContentPreview: false
+        },
         fileChanges: [
           {
             path: 'SKILL.md',
@@ -365,10 +393,10 @@ function createBackend() {
             newHash: 'hash-draft',
             oldSize: 120,
             newSize: input.content.length,
-            diff: EDIT_DIFF
+            diffOmitted: true
           }
         ],
-        diff: EDIT_DIFF
+        skillDiff: EDIT_DIFF
       }
     }
     if (input.kind === 'create') {
@@ -377,62 +405,116 @@ function createBackend() {
         `---\nname: ${input.name ?? input.dirName}\ndescription: ${input.description ?? ''}\n---\n\n# ${input.name ?? input.dirName}\n`
       const blocking = !content.includes('name:')
       return {
-        ...base,
-        title: `新建技能：${input.name ?? input.dirName}（全局技能目录）`,
-        description: '创建新的技能目录与 SKILL.md 并记录初始版本；新建即生效，仅对新会话生效。',
-        details: [`目标目录：C:/fake/skills/${input.dirName}`],
-        issues: blocking
-          ? [{ level: 'error', code: 'frontmatter-missing', message: '缺少有效的 YAML frontmatter。' }]
-          : [],
-        blocking,
-        valid: !blocking,
+        summary: {
+          title: `新建技能：${input.name ?? input.dirName}（全局技能目录）`,
+          description: '创建新的技能目录与 SKILL.md 并记录初始版本；新建即生效，仅对新会话生效。',
+          details: [`目标目录：C:/fake/skills/${input.dirName}`],
+          issues: blocking
+            ? [{ level: 'error', code: 'frontmatter-missing', message: '缺少有效的 YAML frontmatter。' }]
+            : [],
+          blocking,
+          stale: false,
+          valid: !blocking,
+          fileStats: { added: 1, modified: 0, removed: 0 },
+          hasFileChanges: true,
+          hasContentPreview: true
+        },
         fileChanges: [{ path: 'SKILL.md', type: 'added', newHash: 'hash-new', newSize: content.length }],
+        skillDiff: null,
         contentPreview: content
       }
     }
     if (input.kind === 'share') {
       const modeLabel = input.mode === 'symlink' ? '软链接' : '复制'
+      const files: FileChange[] =
+        input.mode === 'copy'
+          ? [{ path: 'SKILL.md', type: 'added', newHash: 'hash-import', newSize: 120 }]
+          : []
       return {
-        ...base,
-        title: `共享技能：${skillName(input.sourceId)} → bot「${input.targetBotId}」（${modeLabel}）`,
-        description: '共享会写入目标 bot 的生效目录（仅对新会话生效），并记录来源与导入版本。',
-        details: [input.mode === 'symlink' ? '创建目录软链接' : '复制文件到目标 bot'],
-        fileChanges:
-          input.mode === 'copy'
-            ? [{ path: 'SKILL.md', type: 'added', newHash: 'hash-import', newSize: 120 }]
-            : []
+        summary: {
+          title: `共享技能：${skillName(input.sourceId)} → bot「${input.targetBotId}」（${modeLabel}）`,
+          description: '共享会写入目标 bot 的生效目录（仅对新会话生效），并记录来源与导入版本。',
+          details: [input.mode === 'symlink' ? '创建目录软链接' : '复制文件到目标 bot'],
+          issues: [],
+          blocking: false,
+          stale: false,
+          valid: true,
+          fileStats: input.mode === 'copy' ? { added: 1, modified: 0, removed: 0 } : ZERO_STATS,
+          hasFileChanges: files.length > 0,
+          hasContentPreview: false
+        },
+        fileChanges: files,
+        skillDiff: null
       }
     }
     if (input.kind === 'disable') {
       return {
-        ...base,
-        title: `停用技能：${skillName(input.skillId)}（移动到禁用目录）`,
-        description: '把整个技能目录移动到独立的禁用目录（不被扫描加载）；发布前自动快照当前整目录。',
-        details: ['禁用目录：C:/fake/skills-disabled/' + skillName(input.skillId)]
+        summary: {
+          title: `停用技能：${skillName(input.skillId)}（移动到禁用目录）`,
+          description: '把整个技能目录移动到独立的禁用目录（不被扫描加载）；发布前自动快照当前整目录。',
+          details: ['禁用目录：C:/fake/skills-disabled/' + skillName(input.skillId)],
+          issues: [],
+          blocking: false,
+          stale: false,
+          valid: true,
+          fileStats: ZERO_STATS,
+          hasFileChanges: false,
+          hasContentPreview: false
+        },
+        fileChanges: [],
+        skillDiff: null
       }
     }
     if (input.kind === 'enable') {
       return {
-        ...base,
-        title: `启用技能：${skillName(input.skillId)}（移回生效目录）`,
-        description: '把整个技能目录从禁用目录移回生效目录并记录启用版本（仅对新会话生效）。',
-        details: ['生效目录：C:/fake/skills/' + skillName(input.skillId)]
+        summary: {
+          title: `启用技能：${skillName(input.skillId)}（移回生效目录）`,
+          description: '把整个技能目录从禁用目录移回生效目录并记录启用版本（仅对新会话生效）。',
+          details: ['生效目录：C:/fake/skills/' + skillName(input.skillId)],
+          issues: [],
+          blocking: false,
+          stale: false,
+          valid: true,
+          fileStats: ZERO_STATS,
+          hasFileChanges: false,
+          hasContentPreview: false
+        },
+        fileChanges: [],
+        skillDiff: null
       }
     }
     if (input.kind === 'delete') {
       return {
-        ...base,
-        title: `删除技能：${skillName(input.skillId)}（移入回收站）`,
-        description: '不硬删除：把整个技能目录移动到回收站（.trash）并保留版本历史。',
-        details: ['回收站目录：C:/fake/skills/.trash']
+        summary: {
+          title: `删除技能：${skillName(input.skillId)}（移入回收站）`,
+          description: '不硬删除：把整个技能目录移动到回收站（.trash）并保留版本历史。',
+          details: ['回收站目录：C:/fake/skills/.trash'],
+          issues: [],
+          blocking: false,
+          stale: false,
+          valid: true,
+          fileStats: ZERO_STATS,
+          hasFileChanges: false,
+          hasContentPreview: false
+        },
+        fileChanges: [],
+        skillDiff: null
       }
     }
     if (input.kind === 'rollback') {
       return {
-        ...base,
-        title: `回退技能：${skillName(input.skillId)} → v1（整目录还原）`,
-        description: '回退会先自动快照当前整棵目录，再把 SKILL.md 与全部资源文件还原到该版本。',
-        details: ['目标版本：v1'],
+        summary: {
+          title: `回退技能：${skillName(input.skillId)} → v1（整目录还原）`,
+          description: '回退会先自动快照当前整棵目录，再把 SKILL.md 与全部资源文件还原到该版本。',
+          details: ['目标版本：v1'],
+          issues: [],
+          blocking: false,
+          stale: false,
+          valid: true,
+          fileStats: { added: 0, modified: 1, removed: 0 },
+          hasFileChanges: true,
+          hasContentPreview: false
+        },
         fileChanges: [
           {
             path: 'scripts/common.sh',
@@ -446,152 +528,281 @@ function createBackend() {
               adds: 1,
               dels: 1,
               unified: '@@ -1 +1 @@\n-echo old\n+echo new\n',
-              truncated: false,
-              lines: []
+              truncated: false
             }
           }
-        ]
+        ],
+        skillDiff: null
       }
     }
     return {
-      ...base,
-      title: '恢复技能：已删除技能（从回收站）',
-      description: '把回收站中的整个技能目录移回原位置并记录恢复版本；仅对新会话生效。',
-      details: ['恢复到原位置']
+      summary: {
+        title: '恢复技能：已删除技能（从回收站）',
+        description: '把回收站中的整个技能目录移回原位置并记录恢复版本；仅对新会话生效。',
+        details: ['恢复到原位置'],
+        issues: [],
+        blocking: false,
+        stale: false,
+        valid: true,
+        fileStats: ZERO_STATS,
+        hasFileChanges: false,
+        hasContentPreview: false
+      },
+      fileChanges: [],
+      skillDiff: null
     }
   }
 
-  const refreshSummaryCounts = (): SkillSummary[] => {
+  const toListItem = (stored: StoredProposal): ProposalListItem =>
+    ({ ...clone(stored.input), id: stored.id, createdAt: stored.createdAt, note: stored.note, preview: clone(stored.preview.summary) }) as ProposalListItem
+
+  const pendingCounts = (): Map<string, number> => {
     const counts = new Map<string, number>()
-    for (const proposal of proposals) {
-      const target = proposalTarget(proposal)
+    for (const stored of proposalStore) {
+      const target = proposalTargetId(stored.input)
       if (target) counts.set(target, (counts.get(target) ?? 0) + 1)
     }
-    return state.skills.map((skill) => ({
-      ...skill,
-      pendingProposalCount: counts.get(skill.id) ?? 0
-    }))
+    return counts
+  }
+
+  const buildSnapshot = (): RefreshResult => {
+    const counts = pendingCounts()
+    return {
+      skills: skillList.map((skill) => ({
+        ...clone(skill),
+        pendingProposalCount: counts.get(skill.id) ?? 0
+      })),
+      bots: clone(bots),
+      proposals: proposalStore.map(toListItem),
+      sharing: clone(sharing),
+      relations: clone(relations),
+      trash: clone(trash),
+      warnings: [],
+      scannedAt: 1_700_000_200_000,
+      roots: { botsDir: 'C:/fake/bots', globalSkillsDir: 'C:/fake/skills' },
+      baselineCreated: 0,
+      externalRecorded: 0
+    }
   }
 
   const pushOperationVersion = (skillId: string, origin: VersionSummary['origin'], note: string) => {
-    const detail = details[skillId]
-    if (!detail) return undefined
-    const id = `v${detail.versions.length + 1}-${origin}`
-    const v = version(id, detail.summary.hash, origin, note, 1_700_001_000_000, detail.summary.treeHash)
-    detail.versions.push(v)
-    detail.summary.versionCount = detail.versions.length
-    detail.summary.latestVersionId = id
-    detail.summary.latestVersionAt = v.at
-    detail.summary.activeVersionId = id
+    const row = skillList.find((skill) => skill.id === skillId)
+    const list = versionsById[skillId]
+    if (!row || !list) return undefined
+    const id = `v${list.length + 1}-${origin}`
+    const v = version(id, row.hash, origin, note, 1_700_001_000_000, row.treeHash)
+    list.unshift(v)
+    row.versionCount = list.length
+    row.latestVersionId = id
+    row.latestVersionAt = v.at
+    row.activeVersionId = id
+    row.activeVersionNumber = list.length
     return id
   }
 
   const handlers = {
-    'skills.refresh': () => {
+    'skills.refresh': (): RefreshResult => {
       calls.push({ name: 'skills.refresh', input: undefined })
-      const skillsNow = refreshSummaryCounts()
-      for (const skill of skillsNow) {
-        const detail = details[skill.id]
-        if (detail) detail.summary.pendingProposalCount = skill.pendingProposalCount
-      }
-      return clone({ ...state, skills: skillsNow, proposals })
+      return clone(buildSnapshot())
     },
-    'skills.detail': (input: { id: string }) => {
+    'skills.detail': (input: { id: string }): SkillDetail => {
       calls.push({ name: 'skills.detail', input: clone(input) })
-      const detail = details[input.id]
-      if (!detail) throw new Error(`找不到技能 ${input.id}`)
-      const count = proposals.filter((proposal) => proposalTarget(proposal) === input.id).length
-      detail.summary.pendingProposalCount = count
-      return clone(detail)
+      const row = skillList.find((skill) => skill.id === input.id)
+      if (!row) throw hostError('not_found', `找不到技能 ${input.id}`)
+      const pending = pendings[input.id]
+      const allResources = resources[input.id] ?? []
+      const first = allResources.slice(0, 30)
+      return clone({
+        summary: {
+          ...row,
+          pendingProposalCount: proposalStore.filter(
+            (stored) => proposalTargetId(stored.input) === input.id
+          ).length
+        },
+        resources: first,
+        resourceTotal: allResources.length,
+        hasMoreResources: allResources.length > first.length,
+        pendingChange: Boolean(pending),
+        pendingFileCount: pending?.fileChanges.length ?? 0,
+        pendingResourcesChanged: pending?.pendingResourcesChanged ?? false
+      })
+    },
+    'skills.files': (
+      input: { id: string; offset?: number; limit?: number }
+    ): ResourcePage => {
+      calls.push({ name: 'skills.files', input: clone(input) })
+      const all = resources[input.id] ?? []
+      const offset = input.offset ?? 0
+      const limit = input.limit ?? 30
+      const page = all.slice(offset, offset + limit)
+      return {
+        id: input.id,
+        files: clone(page),
+        total: all.length,
+        offset,
+        limit,
+        hasMore: offset + page.length < all.length
+      }
+    },
+    'skills.fileContent': (
+      input: { id: string; path: string; offset?: number; limit?: number }
+    ): FileContentChunk => {
+      calls.push({ name: 'skills.fileContent', input: clone(input) })
+      const text =
+        input.path === 'SKILL.md'
+          ? contents[input.id]
+          : resources[input.id]?.some((resource) => resource.path === input.path)
+            ? `# ${input.path}\n`
+            : undefined
+      if (text === undefined) throw hostError('not_found', `找不到文件 ${input.path}`)
+      const offset = Math.max(0, input.offset ?? 0)
+      const limit = Math.min(32_000, Math.max(1, input.limit ?? 32_000))
+      const content = text.slice(offset, offset + limit)
+      return {
+        id: input.id,
+        path: input.path,
+        encoding: 'utf8',
+        offset,
+        limit,
+        totalLength: text.length,
+        content,
+        hasMore: offset + content.length < text.length
+      }
+    },
+    'skills.pendingDiff': (
+      input: { id: string; fileOffset?: number; fileLimit?: number }
+    ): PendingDiffPage => {
+      calls.push({ name: 'skills.pendingDiff', input: clone(input) })
+      const pending = pendings[input.id]
+      const fileLimit = input.fileLimit ?? 15
+      if (!pending) {
+        return {
+          id: input.id,
+          pendingChange: false,
+          pendingResourcesChanged: false,
+          diff: null,
+          fileChanges: [],
+          fileStats: { ...ZERO_STATS },
+          fileTotal: 0,
+          fileOffset: 0,
+          fileLimit,
+          hasMoreFiles: false
+        }
+      }
+      const offset = input.fileOffset ?? 0
+      const all = pending.fileChanges
+      const page = all.slice(offset, offset + fileLimit)
+      const stats = { ...ZERO_STATS }
+      for (const change of all) stats[change.type]++
+      return {
+        id: input.id,
+        pendingChange: true,
+        pendingResourcesChanged: pending.pendingResourcesChanged,
+        diff: pending.diff ? clone(pending.diff) : null,
+        fileChanges: clone(page),
+        fileStats: stats,
+        fileTotal: all.length,
+        fileOffset: offset,
+        fileLimit,
+        hasMoreFiles: offset + page.length < all.length
+      }
     },
     'proposal.create': (input: CreateProposalInput) => {
       calls.push({ name: 'proposal.create', input: clone(input) })
       const note = typeof input.note === 'string' ? input.note : ''
+      let existing = -1
       if (input.kind === 'edit') {
-        const existing = proposals.findIndex(
-          (proposal) => proposal.kind === 'edit' && proposal.skillId === input.skillId
+        const editSkillId = input.skillId
+        existing = proposalStore.findIndex(
+          (stored) => stored.input.kind === 'edit' && stored.input.skillId === editSkillId
         )
-        const id = existing >= 0 ? proposals[existing].id : `p-${++proposalCounter}`
-        const proposal = {
-          id,
-          createdAt: 1_700_001_000_000 + proposalCounter,
-          note,
-          ...input,
-          preview: previewFor(input)
-        } as ProposalSummary
-        if (existing >= 0) proposals[existing] = proposal
-        else proposals.unshift(proposal)
-        return { id }
       }
-      const id = `p-${++proposalCounter}`
-      const proposal = {
+      const id = existing >= 0 ? proposalStore[existing].id : `p-${++proposalCounter}`
+      const stored: StoredProposal = {
         id,
-        createdAt: 1_700_001_000_000 + proposalCounter,
+        createdAt: existing >= 0 ? proposalStore[existing].createdAt : 1_700_001_000_000 + proposalCounter,
         note,
-        ...input,
+        input: clone(input),
         preview: previewFor(input)
-      } as ProposalSummary
-      proposals.unshift(proposal)
+      }
+      if (existing >= 0) proposalStore[existing] = stored
+      else proposalStore.unshift(stored)
       return { id }
+    },
+    'proposal.preview': (
+      input: { id: string; fileOffset?: number; fileLimit?: number }
+    ): ProposalPreviewPage => {
+      calls.push({ name: 'proposal.preview', input: clone(input) })
+      const stored = proposalStore.find((item) => item.id === input.id)
+      if (!stored) throw hostError('not_found', '找不到待发布提案')
+      const offset = input.fileOffset ?? 0
+      const fileLimit = input.fileLimit ?? 15
+      const all = stored.preview.fileChanges
+      const page = all.slice(offset, offset + fileLimit)
+      return {
+        id: stored.id,
+        ...clone(stored.preview.summary),
+        fileChanges: clone(page),
+        fileOffset: offset,
+        fileLimit,
+        fileTotal: all.length,
+        hasMoreFiles: offset + page.length < all.length,
+        skillDiff: stored.preview.skillDiff ? clone(stored.preview.skillDiff) : null,
+        ...(stored.preview.contentPreview !== undefined
+          ? { contentPreview: stored.preview.contentPreview, contentPreviewTruncated: false }
+          : {})
+      }
     },
     'proposal.discard': (input: { id: string }) => {
       calls.push({ name: 'proposal.discard', input: clone(input) })
-      const index = proposals.findIndex((proposal) => proposal.id === input.id)
-      if (index >= 0) proposals.splice(index, 1)
+      const index = proposalStore.findIndex((stored) => stored.id === input.id)
+      if (index >= 0) proposalStore.splice(index, 1)
       return { id: input.id }
     },
     'proposal.publish': (
       input: { id: string; note?: string }
     ): { id: string; kind: ProposalKind; versionId?: string; backupVersionId?: string; message: string } => {
       calls.push({ name: 'proposal.publish', input: clone(input) })
-      const index = proposals.findIndex((proposal) => proposal.id === input.id)
-      if (index < 0) throw new Error('找不到待发布提案')
-      const proposal = proposals[index]
-      proposals.splice(index, 1)
+      const index = proposalStore.findIndex((stored) => stored.id === input.id)
+      if (index < 0) throw hostError('not_found', '找不到待发布提案')
+      const stored = proposalStore[index]
+      proposalStore.splice(index, 1)
+      const proposal = stored.input
       const note = (input.note ?? proposal.note ?? '').trim()
       if (proposal.kind === 'edit') {
-        const detail = details[proposal.skillId]
-        if (detail) {
-          detail.content = proposal.content
-          detail.summary.hash = 'hash-draft'
-          detail.summary.treeHash = 'tree-published'
-          detail.pendingChange = false
-          detail.pendingDiff = null
-          detail.pendingFileChanges = []
-          const id = `v${detail.versions.length + 1}-publish`
+        const row = skillList.find((skill) => skill.id === proposal.skillId)
+        const list = versionsById[proposal.skillId]
+        if (row && list) {
+          contents[proposal.skillId] = proposal.content
+          row.hash = 'hash-draft'
+          row.treeHash = 'tree-published'
+          delete pendings[proposal.skillId]
+          const id = `v${list.length + 1}-publish`
           const v = version(id, 'hash-draft', 'publish', note || '发布草稿', 1_700_001_000_000, 'tree-published')
-          detail.versions.push(v)
-          detail.summary.versionCount = detail.versions.length
-          detail.summary.latestVersionId = id
-          detail.summary.latestVersionAt = v.at
-          detail.summary.activeVersionId = id
-          const row = state.skills.find((skill) => skill.id === proposal.skillId)
-          if (row) {
-            row.hash = detail.summary.hash
-            row.treeHash = detail.summary.treeHash
-            row.versionCount = detail.versions.length
-            row.latestVersionId = id
-            row.activeVersionId = id
-          }
-          return { id: proposal.id, kind: 'edit', versionId: id, message: '编辑草稿已发布到生效目录' }
+          list.unshift(v)
+          row.versionCount = list.length
+          row.latestVersionId = id
+          row.latestVersionAt = v.at
+          row.activeVersionId = id
+          row.activeVersionNumber = list.length
+          return { id: stored.id, kind: 'edit', versionId: id, message: '编辑草稿已发布到生效目录' }
         }
       }
       if (proposal.kind === 'disable' || proposal.kind === 'enable') {
         const enabled = proposal.kind === 'enable'
-        const row = state.skills.find((skill) => skill.id === proposal.skillId)
-        const detail = details[proposal.skillId]
+        const row = skillList.find((skill) => skill.id === proposal.skillId)
         if (row) {
           row.enabled = enabled
           row.disabledLocation = enabled ? undefined : 'disabled-dir'
           if (!enabled) row.dirPath = `C:/fake/skills-disabled/${row.name}`
         }
-        if (detail) {
-          detail.summary.enabled = enabled
-          detail.summary.disabledLocation = enabled ? undefined : 'disabled-dir'
-        }
-        const versionId = pushOperationVersion(proposal.skillId, proposal.kind, enabled ? '启用：移回生效目录' : '停用：移动到禁用目录')
+        const versionId = pushOperationVersion(
+          proposal.skillId,
+          proposal.kind,
+          enabled ? '启用：移回生效目录' : '停用：移动到禁用目录'
+        )
         return {
-          id: proposal.id,
+          id: stored.id,
           kind: proposal.kind,
           versionId,
           message: enabled
@@ -600,11 +811,13 @@ function createBackend() {
         }
       }
       if (proposal.kind === 'delete') {
-        const idx = state.skills.findIndex((skill) => skill.id === proposal.skillId)
-        const row = idx >= 0 ? state.skills[idx] : undefined
-        if (idx >= 0) state.skills.splice(idx, 1)
-        delete details[proposal.skillId]
-        state.trash.unshift({
+        const idx = skillList.findIndex((skill) => skill.id === proposal.skillId)
+        const row = idx >= 0 ? skillList[idx] : undefined
+        if (idx >= 0) skillList.splice(idx, 1)
+        delete contents[proposal.skillId]
+        delete resources[proposal.skillId]
+        delete pendings[proposal.skillId]
+        trash.unshift({
           trashId: 'trash-1',
           skillId: proposal.skillId,
           name: row?.name ?? proposal.skillId,
@@ -612,90 +825,123 @@ function createBackend() {
           trashPath: 'C:/fake/skills/.trash/item',
           at: 1_700_001_000_000
         })
-        return { id: proposal.id, kind: 'delete', versionId: 'v-delete', message: '已移入回收站（trash-1），可在回收站恢复' }
+        return { id: stored.id, kind: 'delete', versionId: 'v-delete', message: '已移入回收站（trash-1），可在回收站恢复' }
       }
       if (proposal.kind === 'rollback') {
-        return { id: proposal.id, kind: 'rollback', versionId: 'v-rollback', message: '已回退到 v1（整目录还原）' }
+        return { id: stored.id, kind: 'rollback', versionId: 'v-rollback', message: '已回退到 v1（整目录还原）' }
       }
       if (proposal.kind === 'share') {
         return {
-          id: proposal.id,
+          id: stored.id,
           kind: 'share',
           versionId: 'v-import',
           message: `已共享为 bot/${proposal.targetBotId}/${skillName(proposal.sourceId)}（${proposal.mode === 'symlink' ? '软链接' : '复制'}）`
         }
       }
       if (proposal.kind === 'create') {
-        return { id: proposal.id, kind: 'create', versionId: 'v-create', message: `已新建技能 global/${proposal.dirName}` }
+        return { id: stored.id, kind: 'create', versionId: 'v-create', message: `已新建技能 global/${proposal.dirName}` }
       }
-      return { id: proposal.id, kind: 'restore', versionId: 'v-restore', message: '已恢复技能 global/source-skill' }
+      return { id: stored.id, kind: 'restore', versionId: 'v-restore', message: '已恢复技能 global/source-skill' }
     },
-    'history.diff': (input: { id: string; from: string; to: string }): DiffResponse => {
+    'history.diff': (
+      input: { id: string; from: string; to: string; fileOffset?: number; fileLimit?: number }
+    ): DiffResponse => {
       calls.push({ name: 'history.diff', input: clone(input) })
-      const skillDiff = {
+      const skillDiff: DiffResult = {
         identical: false,
         adds: 1,
         dels: 1,
         unified: '@@ -1,3 +1,3 @@\n # thcli-overview\n-旧的一行\n+新的一行\n',
-        truncated: false,
-        lines: []
+        truncated: false
       }
+      const allFiles: FileChange[] = [
+        {
+          path: 'SKILL.md',
+          type: 'modified',
+          oldHash: 'hash-overview-v1',
+          newHash: 'hash-overview-v2',
+          oldSize: 100,
+          newSize: 110,
+          diffOmitted: true
+        },
+        { path: 'scripts/common.sh', type: 'added', newHash: 'sha-script', newSize: 32 }
+      ]
+      const offset = input.fileOffset ?? 0
+      const fileLimit = input.fileLimit ?? 15
+      const page = allFiles.slice(offset, offset + fileLimit)
       return {
         fromLabel: 'v1（hash-ove）',
         toLabel: 'v2（hash-ove）',
         fromHash: 'hash-overview-v1',
         toHash: 'hash-overview-v2',
         diff: skillDiff,
-        fileChanges: [
-          {
-            path: 'SKILL.md',
-            type: 'modified',
-            oldHash: 'hash-overview-v1',
-            newHash: 'hash-overview-v2',
-            oldSize: 100,
-            newSize: 110,
-            diff: skillDiff
-          },
-          { path: 'scripts/common.sh', type: 'added', newHash: 'sha-script', newSize: 32 }
-        ]
+        fileChanges: clone(page),
+        fileStats: { added: 1, modified: 1, removed: 0 },
+        fileTotal: allFiles.length,
+        fileOffset: offset,
+        fileLimit,
+        hasMoreFiles: offset + page.length < allFiles.length
+      }
+    },
+    'history.versions': (
+      input: { id: string; offset?: number; limit?: number }
+    ): VersionPage => {
+      calls.push({ name: 'history.versions', input: clone(input) })
+      const all = versionsById[input.id] ?? []
+      const offset = input.offset ?? 0
+      const limit = input.limit ?? 20
+      const page = all.slice(offset, offset + limit)
+      return {
+        id: input.id,
+        versions: clone(page),
+        total: all.length,
+        offset,
+        limit,
+        hasMore: offset + page.length < all.length
       }
     },
     'history.annotate': (input: { id: string; versionId: string; note: string }) => {
       calls.push({ name: 'history.annotate', input: clone(input) })
-      return {
-        version: version(
-          input.versionId,
-          'hash-overview-v2',
-          'edit',
-          input.note,
-          1_700_000_100_000,
-          'tree-global/thcli-overview'
-        )
+      const list = versionsById[input.id] ?? []
+      const target = list.find((item) => item.id === input.versionId)
+      const updated = {
+        ...(target ?? version(input.versionId, 'hash-overview-v2', 'edit', input.note, 1_700_000_100_000, 'tree-global/thcli-overview')),
+        note: input.note
       }
+      if (target) target.note = input.note
+      return { version: clone(updated) }
     },
     'history.recordCurrent': (input: { id: string; note: string }) => {
       calls.push({ name: 'history.recordCurrent', input: clone(input) })
-      return {
-        version: version(
-          'v3-manual',
-          'hash-manual',
-          'manual',
-          input.note || '记录当前目录内容',
-          1_700_000_400_000,
-          'tree-global/thcli-overview'
-        )
+      const row = skillList.find((skill) => skill.id === input.id)
+      const list = versionsById[input.id] ?? []
+      const v = version(
+        `v${list.length + 1}-manual`,
+        row?.hash ?? 'hash-manual',
+        'manual',
+        input.note || '记录当前目录内容',
+        1_700_000_400_000,
+        row?.treeHash ?? 'tree-manual'
+      )
+      list.unshift(v)
+      if (row) {
+        row.versionCount = list.length
+        row.activeVersionId = v.id
+        row.activeVersionNumber = list.length
       }
+      delete pendings[input.id]
+      return { version: clone(v) }
     }
   }
 
-  return { state, details, calls, handlers, relations, sharing, bots, skills, proposals }
+  return { calls, handlers, skillList }
 }
 
 async function mountPanel() {
   const backend = createBackend()
   const host = mockHost({ requests: backend.handlers })
   const view = await mount(panel, { host })
-  await view.settled()
+  for (let i = 0; i < 3; i++) await view.settled()
   return { view, backend }
 }
 
@@ -742,6 +988,7 @@ test('editing creates an edit proposal; publishing needs confirmation with risk 
   assert.ok(view.find({ text: /风险检查通过/ }))
 
   await view.press({ text: '保存为待发布草稿' })
+  await view.settled()
   const creates = backend.calls.filter((call) => call.name === 'proposal.create')
   assert.equal(creates.length, 1)
   assert.deepEqual(creates[0].input, {
@@ -754,27 +1001,40 @@ test('editing creates an edit proposal; publishing needs confirmation with risk 
   })
   // Creating a proposal does not open a publish confirmation, and the editor closes.
   assert.equal(view.find({ text: /确认操作/ }), null)
-  await view.settled()
   assert.ok(view.find({ text: /已生成待发布提案（编辑草稿）/ }))
   assert.ok(view.find({ text: /该技能的待发布提案/ }))
   assert.ok(view.find({ text: /编辑技能：thcli-overview（SKILL\.md）/ }))
   assert.ok(view.find({ text: /可发布/ }))
-  assert.ok(view.find({ text: /文件级差异预览/ }))
   assert.equal(view.find({ label: 'SKILL.md 内容（草稿编辑）' }), null)
+
+  // Heavy file-level preview is loaded lazily on demand.
+  assert.equal(view.find({ text: /文件级差异预览/ }), null)
+  await view.press({ text: '加载文件级预览' })
+  await view.settled()
+  assert.ok(view.find({ text: /文件级差异预览/ }))
+  const previewCalls = backend.calls.filter((call) => call.name === 'proposal.preview')
+  assert.equal(previewCalls.length, 1)
+  assert.deepEqual(previewCalls[0].input, { id: 'p-1', fileOffset: 0, fileLimit: 15 })
+  const previewDiff = view.findAll({ type: 'CodeView' }).find((node) =>
+    String(node.props.label ?? '').includes('SKILL.md')
+  )
+  assert.match(String(previewDiff?.props.code ?? ''), /\+草稿新增/)
 
   // Publishing opens the confirmation card with preview; nothing sent until confirmed.
   assert.equal(backend.calls.some((call) => call.name === 'proposal.publish'), false)
   await view.press({ text: '发布提案' })
+  await view.settled()
   assert.ok(view.find({ text: /确认操作/ }))
   assert.ok(view.find({ text: /将发布待发布提案/ }))
   assert.ok(view.find({ text: /发布只对新会话生效/ }))
+  assert.ok(view.find({ text: /文件级差异预览/ }))
   assert.equal(backend.calls.some((call) => call.name === 'proposal.publish'), false)
 
   await view.press({ text: '确认执行' })
+  await view.settled()
   const publishes = backend.calls.filter((call) => call.name === 'proposal.publish')
   assert.equal(publishes.length, 1)
   assert.deepEqual(publishes[0].input, { id: 'p-1', note: '测试保存' })
-  await view.settled()
   assert.ok(view.find({ text: /已发布提案/ }))
   assert.ok(view.find({ text: /发布只对新会话生效/ }))
   assert.equal(view.find({ text: /该技能的待发布提案/ }), null)
@@ -788,18 +1048,21 @@ test('live risk checks block creating an edit proposal', async () => {
   const { view, backend } = await mountPanel()
 
   await view.press({ text: '编辑草稿' })
+  await view.settled()
   await view.type({ label: 'SKILL.md 内容（草稿编辑）' }, '# 没有 frontmatter 的内容\n', {
     replace: true
   })
   assert.ok(view.find({ text: /缺少有效的 YAML frontmatter/ }))
 
   await view.press({ text: '保存为待发布草稿' })
+  await view.settled()
   assert.equal(backend.calls.some((call) => call.name === 'proposal.create'), false)
   assert.ok(view.find({ text: /未通过风险检查/ }))
   assert.ok(view.find({ label: 'SKILL.md 内容（草稿编辑）' }))
 
   await view.type({ label: 'SKILL.md 内容（草稿编辑）' }, VALID_EDIT, { replace: true })
   await view.press({ text: '保存为待发布草稿' })
+  await view.settled()
   assert.equal(backend.calls.filter((call) => call.name === 'proposal.create').length, 1)
   assert.deepEqual(view.errors, [])
   await view.unmount()
@@ -821,15 +1084,16 @@ test('disabled skills area can view a disabled skill and one-click generate an e
   const enableButtons = view.findAll({ text: '一键移回启用（生成提案）' })
   assert.equal(enableButtons.length, 2)
   await view.press(enableButtons[0])
+  await view.settled()
   const creates = backend.calls.filter((call) => call.name === 'proposal.create')
   assert.equal(creates.length, 1)
   assert.deepEqual(creates[0].input, { kind: 'enable', skillId: 'global/old-skill' })
-  await view.settled()
   // Creating an enable proposal jumps to the pending-proposals tab.
   assert.ok(view.find({ text: /启用技能：old-skill（移回生效目录）/ }))
   assert.ok(view.find({ text: /可发布/ }))
 
   await view.press({ text: '发布提案' })
+  await view.settled()
   assert.ok(view.find({ text: /确认操作/ }))
   await view.press({ text: '确认执行' })
   await view.settled()
@@ -847,9 +1111,9 @@ test('disable, delete, rollback and share generate proposals; discard and blocki
 
   // Disable generates a proposal; no confirm card until publish; discard removes it.
   await view.press({ text: '停用（生成提案）' })
+  await view.settled()
   let creates = backend.calls.filter((call) => call.name === 'proposal.create')
   assert.deepEqual(creates[0].input, { kind: 'disable', skillId: 'global/thcli-overview' })
-  await view.settled()
   assert.ok(view.find({ text: /停用技能：thcli-overview（移动到禁用目录）/ }))
   assert.equal(view.find({ text: /确认操作/ }), null)
 
@@ -866,12 +1130,12 @@ test('disable, delete, rollback and share generate proposals; discard and blocki
 
   // Delete generates a proposal.
   await view.press({ text: '删除（生成提案）' })
+  await view.settled()
   creates = backend.calls.filter((call) => call.name === 'proposal.create')
   assert.deepEqual(creates[creates.length - 1].input, {
     kind: 'delete',
     skillId: 'global/thcli-overview'
   })
-  await view.settled()
   assert.ok(view.find({ text: /删除技能：thcli-overview（移入回收站）/ }))
   await view.press({ text: '丢弃提案' })
   await view.press({ text: '确认执行' })
@@ -886,18 +1150,24 @@ test('disable, delete, rollback and share generate proposals; discard and blocki
   assert.equal(rollbackButtons.length, 2)
   assert.equal(rollbackButtons[0].disabled, true) // v2 matches the current tree
   await view.press(rollbackButtons[1])
+  await view.settled()
   creates = backend.calls.filter((call) => call.name === 'proposal.create')
   assert.deepEqual(creates[creates.length - 1].input, {
     kind: 'rollback',
     skillId: 'global/thcli-overview',
     versionId: 'v1-aaaa'
   })
-  await view.settled()
   assert.ok(view.find({ text: /回退技能：thcli-overview → v1（整目录还原）/ }))
+
+  // Full preview is lazy; loading it shows file-level diff details.
+  await view.press({ text: '加载文件级预览' })
+  await view.settled()
   assert.ok(view.find({ text: /文件级差异预览/ }))
+  assert.ok(view.find({ text: /scripts\/common\.sh/ }))
 
   // Publish the rollback proposal through confirmation.
   await view.press({ text: '发布提案' })
+  await view.settled()
   await view.press({ text: '确认执行' })
   await view.settled()
   const rollbackPublish = backend.calls.filter((call) => call.name === 'proposal.publish').at(-1)
@@ -911,11 +1181,11 @@ test('disable, delete, rollback and share generate proposals; discard and blocki
   await view.type({ label: '技能名称' }, '新技能')
   await view.type({ label: '初始内容（可选）' }, '# no frontmatter\n')
   await view.press({ text: '生成新建提案' })
+  await view.settled()
   creates = backend.calls.filter((call) => call.name === 'proposal.create')
   const createInput = creates[creates.length - 1].input as { kind: string; dirName: string }
   assert.equal(createInput.kind, 'create')
   assert.equal(createInput.dirName, 'new-skill')
-  await view.settled()
   assert.ok(view.find({ text: /阻止发布/ }))
   const blockedPublish = view.find({ text: '发布提案' })
   assert.equal(blockedPublish?.disabled, true)
@@ -928,6 +1198,7 @@ test('disable, delete, rollback and share generate proposals; discard and blocki
   await view.select({ label: '源技能' }, 'global/thcli-overview')
   await view.select({ label: '目标 bot' }, 'bot-2')
   await view.press({ text: '生成共享提案' })
+  await view.settled()
   creates = backend.calls.filter((call) => call.name === 'proposal.create')
   assert.deepEqual(creates[creates.length - 1].input, {
     kind: 'share',
@@ -935,7 +1206,6 @@ test('disable, delete, rollback and share generate proposals; discard and blocki
     targetBotId: 'bot-2',
     mode: 'symlink'
   })
-  await view.settled()
   assert.ok(view.find({ text: /共享技能：thcli-overview → bot「bot-2」（软链接）/ }))
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
@@ -957,14 +1227,19 @@ test('history diff shows file-level changes and SKILL.md line diff', async () =>
   assert.deepEqual(diffCall?.input, {
     id: 'global/thcli-overview',
     from: 'v1-aaaa',
-    to: 'v2-bbbb'
+    to: 'v2-bbbb',
+    fileOffset: 0,
+    fileLimit: 15
   })
   assert.ok(view.find({ text: /修改文件 1/ }))
   assert.ok(view.find({ text: /新增文件 1/ }))
   assert.ok(view.find({ text: /scripts\/common\.sh/ }))
   assert.ok(view.find({ text: /\+1/ }))
-  const diffView = view.find({ type: 'CodeView' })
-  assert.match(String(diffView?.props.label ?? ''), /SKILL\.md/)
+  const diffView = view.findAll({ type: 'CodeView' }).find((node) =>
+    String(node.props.label ?? '').includes('SKILL.md')
+  )
+  assert.ok(diffView)
+  assert.match(String(diffView?.props.code ?? ''), /\+新的一行/)
 
   await view.press({ text: '重新检测与最新快照的差异' })
   await view.settled()
@@ -992,5 +1267,53 @@ test('graph tab highlights neighbors, shows edge sources and recenters on a clic
   assert.ok(view.find({ text: /thcli-shared（当前节点）/ }))
   assert.ok(view.find({ text: /共享资源/ }))
   assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('refresh failure stops auto retries, shows an error with a manual retry button, and recovers', async () => {
+  const backend = createBackend()
+  let fail = true
+  const handlers = {
+    ...backend.handlers,
+    'skills.refresh': () => {
+      if (fail) {
+        backend.calls.push({ name: 'skills.refresh', input: undefined })
+        throw hostError('action_failed', 'value exceeds 262144 bytes')
+      }
+      return backend.handlers['skills.refresh']()
+    }
+  }
+  const host = mockHost({ requests: handlers })
+  const view = await mount(panel, { host })
+  for (let i = 0; i < 3; i++) await view.settled()
+
+  assert.ok(view.find({ text: /操作未完成/ }))
+  assert.ok(view.find({ text: /刷新失败：value exceeds 262144 bytes/ }))
+  assert.ok(view.find({ text: /已停止自动重试/ }))
+  assert.ok(view.find({ text: /失败后已停止自动刷新，避免触发请求限流/ }))
+  assert.ok(view.find({ text: '重试' }))
+  const callsAfterFailure = backend.calls.filter((call) => call.name === 'skills.refresh').length
+  assert.equal(callsAfterFailure, 1)
+
+  // Event-driven auto refreshes must stay off after a failure instead of looping.
+  await view.post('skills.changed', { reason: 'proposal-create' })
+  for (let i = 0; i < 3; i++) await view.settled()
+  assert.equal(
+    backend.calls.filter((call) => call.name === 'skills.refresh').length,
+    callsAfterFailure
+  )
+  assert.ok(view.find({ text: /刷新失败：value exceeds 262144 bytes/ }))
+
+  // Manual retry succeeds, clears the error and resumes normal rendering.
+  fail = false
+  await view.press({ text: '重试' })
+  for (let i = 0; i < 3; i++) await view.settled()
+  assert.equal(backend.calls.filter((call) => call.name === 'skills.refresh').length, 2)
+  assert.equal(view.find({ text: /刷新失败/ }), null)
+  assert.equal(view.find({ text: /操作未完成/ }), null)
+  assert.ok(view.find({ text: /7 个技能/ }))
+  assert.ok(view.find({ text: /SKILL\.md 内容/ }))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
   await view.unmount()
 })

@@ -7,6 +7,9 @@ Orca 右侧栏插件：扫描并管理 Orca bot 的技能，提供**统一待发
 > - **版本快照覆盖整个技能目录**：SKILL.md + scripts/、references/、assets/ 等所有子目录与文件（递归，含二进制），内容寻址去重存储；回退时把整个目录还原到该版本状态（新增/修改/删除文件全部处理）。
 > - **发布前自动快照**：任何会改动已有技能目录的发布（编辑、停用/启用、删除、回退）都会先把当前整目录树记录为版本（若尚未快照）；发布只对**之后新开的会话**生效，运行中的旧会话不受影响。
 > - **停用 = 移动整个技能目录到独立禁用目录**：`<技能根目录>-disabled/<目录名>/`（默认 `~/.qoder-cn/skills-disabled/`、`~/.orca/bots/<bot>/skills-disabled/`），不被扫描加载；面板有「已停用技能」区域可查看并一键生成启用提案移回。旧的 `SKILL.md.disabled` 机制继续兼容显示，可通过启用提案恢复。
+> - **刷新响应瘦身 + 懒加载分页**：`skills.refresh` 只返回摘要（名称、描述、路径、状态、计数、哈希、提案摘要），不再内联文件正文、base64 blob、版本列表或完整文件级 diff；SKILL.md 正文、资源清单、版本时间线、待处理差异、版本对比与提案完整预览都按需 lazy 请求并分页/设上限，单个响应远小于 256KiB。
+> - **文件内容 blob 落盘**：因 Orca `orca.storage` 单个 value 上限 262144 字节，文件内容（含 >256KiB 的二进制）改为存放在宿主机插件数据目录 `~/.orca/skill-panel/blobs/<sha256>.json`（可用 `sp.config.blobDir` 或环境变量 `SKILL_PANEL_BLOB_DIR` 覆盖），`orca.storage` 只保留版本清单、提案、来源、回收站等小元数据；旧版遗留的 `sp.blob.*` 会在刷新时清理。
+> - **刷新失败停止自动重试**：`skills.refresh` 一旦失败就暂停事件驱动的自动刷新，界面展示错误与手动「重试」按钮，避免失败后紧循环触发面板帧限流（`请求过多`）；手动重试成功后才恢复自动刷新。
 
 ## 功能
 
@@ -41,6 +44,7 @@ Orca 右侧栏插件：扫描并管理 Orca bot 的技能，提供**统一待发
      - **风险检查**（通过 / 提示 / 阻止发布）；
      - **文件级差异预览**（新增/修改/删除文件、大小、二进制标记、修改文本文件的行级 unified diff；新建/共享附 SKILL.md 内容预览）；
      - 失效原因（如基准过期、目标冲突、版本已一致、回收站记录不存在等）。
+   - 完整预览（文件级差异分页 + SKILL.md 行级 diff + 新建/共享的内容预览）默认按需加载：点击卡片上的「加载文件级预览」或在发布确认时自动请求 `proposal.preview`；刷新里的提案只带摘要与统计（新增/修改/删除文件数、是否可发布、失效原因）。
    - 「发布提案」打开确认卡片：展示同样的预览 + 可编辑「发布说明」（写入版本时间线）+ 「发布只对新会话生效」提示；确认执行后才会真正写磁盘/记录版本；存在阻断错误或失效时不可发布。
    - 「丢弃提案」需二次确认，只删除提案记录，不改动生效目录与版本历史。
 
@@ -106,8 +110,9 @@ Orca 右侧栏插件：扫描并管理 Orca bot 的技能，提供**统一待发
 
 ## 整目录快照与存储模型
 
-- **文件内容寻址去重**：每个文件的原始字节计算 sha256；文本（合法 UTF-8、无 NUL）以 `utf8` 存储，二进制以 `base64` 存储到 `sp.blob.<sha256>`；相同文件只存一份（真实 21 个全局技能、280 文件/约 3.85MB 首次基线试跑正常，其中 25 个二进制文件）。
+- **文件内容寻址去重（落盘）**：每个文件的原始字节计算 sha256；文本（合法 UTF-8、无 NUL）以 `utf8` 存储，二进制以 `base64` 存储到宿主机插件数据目录 `~/.orca/skill-panel/blobs/<sha256>.json`（`sp.config.blobDir` 或 `SKILL_PANEL_BLOB_DIR` 可改，测试/check 指向临时目录）；相同文件只存一份。文件内容不再写入 `orca.storage`，因此单个二进制文件可以远超 Orca 的单值 262144 字节限制（v0.5.0 在真实 21 个技能/280 文件/3.85MB 数据上首次基线触发 `value exceeds 262144 bytes`，根因是 321KB 的 mp3 二进制 base64 blob 被当作单个 storage value 保存）。旧版遗留的 `sp.blob.*` 键在刷新时尽力删除。
 - **版本记录**保存文件清单（路径、sha256、大小、编码）、整棵树的哈希 `treeHash`、SKILL.md 哈希与大小；`findActiveVersionId` 用 `treeHash` 认定当前生效/当前记录版本（只改脚本也会被识别）。
+- **响应大小与分页上限**（`src/core/limits.ts`）：`skills.refresh` 只回摘要；`skills.detail` 最多内联前 30 个资源清单，其余走 `skills.files`（每页最多 50）；`skills.fileContent` 每次最多 32000 字符（面板按需循环读取 SKILL.md，超过 300000 字符标记截断），大二进制也按同上限分块 base64 返回；`history.versions` 默认每页 20（最大 50）；`history.diff` / `skills.pendingDiff` / `proposal.preview` 文件级差异默认每页 15 个文件（最大 40），单页内联行级 diff 预算约 140000 字节，单文件行级 diff 上限 8000 字符（超大/二进制/预算耗尽标记 `diffOmitted` 或 `binary`），SKILL.md 行级 diff 单独返回且上限 24000 字符；提案内容预览上限 12000 字符。刷新响应仅约数十 KB。
 - **回退/发布**按文件级差异应用整树：新增/修改文件从 blob 还原（二进制按字节原样），删除目标版本不存在的文件，清理空目录；`.git` 等点开头条目不动；启用/停用状态保持（逻辑 `SKILL.md` 映射到当前生效文件名）。
 - **草稿/提案**：只有 `edit` 提案修改 SKILL.md 内容（基于整棵目录树 `baseTreeHash`，任何资源文件变化都会使其过期）；资源文件可在详情中查看，面板暂不支持在提案里编辑资源/脚本内容（如需编辑脚本再发布需另行扩展）。
 
@@ -115,24 +120,31 @@ Orca 右侧栏插件：扫描并管理 Orca bot 的技能，提供**统一待发
 
 ```
 src/
-  protocol.ts          面板 ↔ worker 契约：skills.refresh/detail、proposal.create/discard/publish、history.diff/annotate/recordCurrent
-  worker.ts            trusted-worker 入口：注册请求处理器，返回纯 JSON
-  panel.tsx            components 面板：五个页签、待发布提案卡片/确认、已停用区域、编辑器、文件级 diff、关系图
-  types.ts             领域类型（仅 JSON，worker/panel/core 共享；含 Proposal/ProposalPreview/FileChange/TreeSnapshot）
+  protocol.ts          面板 ↔ worker 契约：
+                       skills.refresh/detail/files/fileContent/pendingDiff、
+                       proposal.create/preview/discard/publish、
+                       history.diff/versions/annotate/recordCurrent
+  worker.ts            trusted-worker 入口：注册请求处理器，返回纯 JSON（清空 undefined 字段）
+  panel.tsx            components 面板：五个页签、待发布提案卡片/懒加载预览与确认、已停用区域、
+                       编辑器、懒加载 SKILL.md/资源/版本/文件级 diff、失败暂停自动刷新+手动重试、关系图
+  types.ts             领域类型（仅 JSON，worker/panel/core 共享；含 Proposal/ProposalListItem/ProposalPreviewPage/FileChange/TreeSnapshot）
   node-builtins.d.ts   最小化的 node:fs/path/crypto/os 类型声明（插件无 @types/node）
-  test-fixtures.ts     测试夹具（临时工作区 + 内存存储 + 文本树快照构造器）
+  test-fixtures.ts     测试夹具（临时工作区 + 内存存储 + 内存 blob store + 文本树快照构造器）
   core/
     frontmatter.ts     纯 frontmatter 解析/序列化、技能名 token（面板也可引用）
     risk.ts            风险检查（纯函数，面板与 worker 共用）
     base64.ts / blobCodec.ts   纯 base64 与文本/二进制 blob 编码
-    blobs.ts           内容寻址 blob 存储（sp.blob.<sha256>）与按清单加载/保存
+    blobStore.ts       落盘内容寻址 blob store：~/.orca/skill-panel/blobs/<sha256>.json（原子写）
+    blobs.ts           按文件清单读写 blob（缺内容保存/缺失报错）
     store.ts           StoreLike 与 Orca storage 适配（写入前 JSON 清理）
-    scanner.ts         扫描生效目录 + -disabled 禁用目录 + 旧 SKILL.md.disabled；整树清单与内容
+    limits.ts          响应大小/分页/截断上限常量与 JSON 字节测量
+    scanner.ts         扫描生效目录 + -disabled 禁用目录 + 旧 SKILL.md.disabled；整树清单与内容；blobDir 配置
     tree.ts            树清单规范化、treeHash、文件级 delta 与摘要
-    treeDiff.ts        文件级增删改 + 修改文本文件的行级 unified diff
-    diff.ts            LCS 行级 diff 与 unified 输出
-    history.ts         整目录版本逻辑（基线/外部检测/发布/回退/说明/记录当前）
-    proposals.ts       统一待发布提案：存储、创建/去重、实时预览、丢弃、发布分发
+    treeDiff.ts        文件级增删改 delta（历史工具模块）
+    diff.ts            LCS 行级 diff 与 unified 输出（capped、无 lines 数组）
+    diffPage.ts        文件级差异分页构造（行级 diff 预算/省略标记、二进制标记、SKILL.md diff）
+    history.ts         整目录版本逻辑（基线/外部检测/发布/回退/说明/记录当前，blob 落盘）
+    proposals.ts       统一待发布提案：存储、创建/去重、摘要预览、分页完整预览、丢弃、发布分发
     sharing.ts         跨 bot 同名共享分组（一致/漂移/软链接）
     relations.ts       四类关系推导、配对索引、邻居查询
     relationNotes.ts   关系来源说明（纯函数，面板也可复用）
@@ -144,13 +156,13 @@ src/
 ## 权限申请
 
 - `execution: "trusted-worker"`：Orca 在宿主机上以**当前用户权限**启动独立 Node.js 进程运行 `src/worker.ts`。该进程可以直接读写用户有权限的文件（包括技能目录、禁用目录、回收站），**文件系统访问不需要也不存在单独的 capability**；安装/启用时用户审批的是「运行插件代码」本身。
-- `capabilities: [{ "kind": "storage:own" }]`：插件私有存储保存版本清单、文件内容 blob、**待发布提案**、来源记录与回收站索引。
+- `capabilities: [{ "kind": "storage:own" }]`：插件私有存储保存版本清单、**待发布提案**、来源记录与回收站索引；文件内容 blob 由 trusted-worker 以当前用户权限落盘到 `~/.orca/skill-panel/blobs/`（插件自己的数据目录，不需要额外 capability）。
 - 不申请其他 capability（不读取 workspace/agent/terminal，不联网，不弹通知）。
 - `engines.orca >= 1.4.248`（使用了 `Box` 等 1.4.248 的组件）。
 
 ## 数据安全设计
 
-- 默认只读展示：面板加载只调用 `skills.refresh` 与 `skills.detail`（读取技能目录 + 写入插件自己的存储基线/外部改动快照），不修改技能文件。
+- 默认只读展示：面板加载只调用 `skills.refresh`、`skills.detail`、`skills.fileContent` 等读取请求（扫描技能目录 + 写入插件自己的存储基线/外部改动快照与 blob 缓存），不修改技能文件。
 - **所有写操作先生成待发布提案**（只写插件存储 `sp.proposals`），不触碰生效目录；生成提案不改历史；**只有确认发布才执行磁盘写入/移动并记录版本**；丢弃提案只删提案记录。
 - 生成/发布时均有校验：编辑草稿校验基准 SKILL.md 哈希与整目录树哈希（外部改动即 `conflict`）；发布再次校验目标/冲突/风险；不覆盖已存在目录/技能/回收站原位置。
 - 发布前自动快照当前整目录（若未记录）；文件写入使用同目录临时文件 + 原子重命名（SKILL.md 为软链接时直接写目标以保留链接）。
@@ -161,12 +173,14 @@ src/
 
 | 键 | 内容 |
 | --- | --- |
-| `sp.config` | （可选，仅测试/check 用）覆盖技能根目录 `{ botsDir, globalSkillsDir }` |
+| `sp.config` | （可选，测试/check/自定义路径用）覆盖 `{ botsDir, globalSkillsDir, blobDir? }` |
 | `sp.versions.<技能id>` | 版本元数据数组（含整棵目录文件清单，不含正文） |
-| `sp.blob.<sha256>` | 文件内容 blob `{ encoding: 'utf8' \| 'base64', data }`（跨版本/技能去重） |
 | `sp.proposals` | 待发布提案数组（编辑/新建/共享/停用/启用/删除/回退/恢复） |
 | `sp.provenance.<技能id>` | 共享来源记录（来源技能、方式、时间、来源哈希） |
 | `sp.trash` | 回收站记录（原路径、备份路径、时间） |
+| `sp.tab` / `sp.contentMode` / `sp.skillFilter` / `sp.skillSearch` / `sp.shareMode` / `sp.graphFilter` / `sp.graphExpanded` / `sp.proposalPreviews` / `sp.proposalPreviewOpen` | 面板 UI 状态 |
+
+文件内容 blob 不在 `orca.storage` 中，而是落盘在 `~/.orca/skill-panel/blobs/<sha256>.json`（可被 `sp.config.blobDir` 或 `SKILL_PANEL_BLOB_DIR` 覆盖）；旧版遗留的 `sp.blob.*` 键会在刷新时尽力清理。
 
 技能 id 形如 `global/<目录名>` 或 `bot/<bot目录>/<技能目录名>`（生效与禁用目录共用同一 id）。
 
@@ -181,7 +195,7 @@ npx -y -p typescript@5.6.3 tsc -p .
 orca plugin inspect . --json
 ```
 
-测试覆盖（当前共 52 个用例）：
+测试覆盖（当前共 54 个用例）：
 
 - `core/risk.test.ts`：frontmatter/空内容/破坏性命令阻断、提示项、安全命令不误报。
 - `core/diff.test.ts` / `core/text.test.ts`：行级 diff、frontmatter 解析与序列化、技能名 token。
@@ -193,15 +207,16 @@ orca plugin inspect . --json
   - 编辑提案隔离/替换/拒绝（风险、过期基准、无变化）、预览、发布、丢弃、资源变化使草稿过期；
   - 整目录回退：脚本被改、笔记被删、二进制被改、额外文件新增后发布回退提案全部恢复并清理空目录/新增文件；回退提案预览；同内容回退失效拒绝；
   - 停用/启用提案：整目录移入 `skills-disabled` 再移回、版本记录 `disable`/`enable`、旧 `SKILL.md.disabled` 兼容启用、禁用目录/生效目录冲突处理；
-  - 新建/共享/删除/恢复提案：预览（文件级新增、内容预览、风险阻止）、发布与冲突拒绝、删除进 `.trash` 并记录 `delete` 版本、恢复记录 `restore` 版本。
-- `panel.test.tsx`：启用/已停用区域与页签、编辑生成提案→发布确认（风险+差异预览+仅新会话生效）、实时风险阻断、已停用技能查看与一键生成启用提案并发布、停用/删除/回退/新建/共享均生成提案、丢弃提案、风险阻断预览禁用发布、历史版本文件级 diff 与未记录差异检测、关系图交互。
+  - 新建/共享/删除/恢复提案：预览（文件级新增、内容预览、风险阻止）、发布与冲突拒绝、删除进 `.trash` 并记录 `delete` 版本、恢复记录 `restore` 版本；
+  - **大数据响应大小**：320 个资源文件 + 320KB 二进制（base64 > 262144 字节）+ 超一页 SKILL.md + 50 个文件大改动的外部版本与回退提案；逐页验证 `skills.refresh`、`skills.detail`、`skills.files`、`skills.fileContent`、`skills.pendingDiff`、`history.versions`、`history.diff`、`proposal.preview` 等每个响应 `JSON.stringify(...)` UTF-8 字节数均 `< 262144`，`orca.storage` 中不出现 `sp.blob.*`，blob 落盘且 >256KiB 二进制可完整回退恢复。
+- `panel.test.tsx`：启用/已停用区域与页签、编辑生成提案→懒加载文件级预览→发布确认（风险+差异预览+仅新会话生效）、实时风险阻断、已停用技能查看与一键生成启用提案并发布、停用/删除/回退/新建/共享均生成提案、丢弃提案、风险阻断预览禁用发布、历史版本文件级 diff 与未记录差异检测、关系图交互；**刷新失败场景**：首次 `skills.refresh` 抛错后显示错误/手动「重试」、收到 `skills.changed` 事件不再自动刷新（不紧循环触发限流）、手动重试成功后恢复加载。
 - `orca plugin check`：三个夹具场景（普通、禁用目录+旧停用文件+软链接、待发布编辑提案预览）均无 issues。
 
-> 测试与 `check` 通过 `sp.config` 或环境变量 `SKILL_PANEL_BOTS_DIR` / `SKILL_PANEL_GLOBAL_SKILLS_DIR` 指向临时夹具，不会触碰真实技能目录。
+> 测试与 `check` 通过 `sp.config` 或环境变量 `SKILL_PANEL_BOTS_DIR` / `SKILL_PANEL_GLOBAL_SKILLS_DIR` / `SKILL_PANEL_BLOB_DIR` 指向临时夹具，不会触碰真实技能目录或真实 blob 目录。
 
 ## 本机安装与启用
 
-**本仓库未在本机 Orca 中正式安装或启用插件**（需要老板授权后执行）。安装前先运行 `orca plugin inspect . --json` 把授权摘要（插件名、版本、`needsApproval`、grants：`trusted-worker` + `storage:own`、贡献的面板、文件数/总大小与内容哈希）给老板确认。步骤：
+**本仓库未在本机 Orca 中正式安装或启用插件**（需要老板授权后执行）。当前插件 id 为 `skill-panel`（插件 key 为 `local.skill-panel`，旧 `orca-skill-panel` 是官方保留前缀会被 Orca 拒绝）。安装前先运行 `orca plugin inspect . --json` 把授权摘要（插件名、版本 0.6.0、`needsApproval`、grants：`trusted-worker` + `storage:own`、贡献的面板、文件数/总大小与内容哈希）给老板确认；重新安装/升级（例如从 0.5.0 升到 0.6.0）会再次要求 `--approve`。步骤：
 
 1. 审批前先查看插件将获得的权限：
    ```sh
@@ -227,7 +242,7 @@ orca plugin inspect . --json
    - 覆盖 SKILL.md 与技能目录内所有非 `.` 开头文件/子目录（递归，含二进制）；`.git` 等点开头条目被忽略且回退不会触碰；单个技能最多 500 个资源文件。
    - 启用/停用状态不进入快照内容：逻辑 `SKILL.md` 始终对应当前生效文件名（`SKILL.md` 或旧停用文件 `SKILL.md.disabled`）；启用时移回生效目录 / 恢复旧文件；停用只移动禁用目录，不产生新的内容版本（记录一条 `disable`/`enable` 审计版本）。
    - 资源目录内的符号链接在快照中按目标内容物化；回退时以普通文件/目录还原；技能目录本身的软链接（共享技能）保持链接路径，移动其链接本身（禁用/启用时把链接移入/移出禁用目录）。
-   - blob 去重存储在插件私有存储，历史不自动清理，删除/回收站不删除 blob；blob 只在出现新文件内容时增长。
+   - blob 去重落盘在 `~/.orca/skill-panel/blobs/`（不是 `orca.storage`），历史不自动清理，删除/回收站不删除 blob；blob 只在出现新文件内容时增长。`orca.storage` 仍有单值 262144 字节上限：`sp.versions.<技能id>`、`sp.proposals`、`sp.provenance.*`、`sp.trash` 仍作为单值保存，技能文件数极多（每版本清单数百文件）或同时保留大量版本/提案/大段编辑草稿时可能接近上限（当前刷新/内容/差异/预览响应均已瘦身分页，不受此限制；如未来版本元数据过大需拆分配置存储键）。
    - `edit` 提案编辑对象仍是 SKILL.md；提案基准是整棵目录树（资源文件变化会使提案过期），但面板暂不支持在提案里编辑资源/脚本内容；如需编辑脚本并随发布生效需扩展文件编辑 UI 与文件级风险检查。
 3. **生效边界**：提案/草稿完全在插件存储；发布才写生效目录。运行中旧会话是否在运行中重读 SKILL.md 取决于各 agent 运行时与 Orca 自身的 bot skills 目录监听/链接同步（`app.asar` 可见 Orca 对 bot `skills` 的 watcher 与 `.claude/skills`/`.agents/skills` 链接，Pi 也有手动 reload 命令）；面板不控制这些运行时。若要求"无论运行时行为都绝不热更新旧会话"，需要进一步与 Orca 确认或关闭相关同步机制——请老板决定。
 4. **禁用目录约定**：`<技能根目录>-disabled` 同级目录（全局 `~/.qoder-cn/skills-disabled/`、bot `~/.orca/bots/<bot>/skills-disabled/`）；改名/移动技能根目录时禁用目录需同步存在约定。旧 `SKILL.md.disabled` 只做兼容显示与启用恢复，不自动迁移；如需把旧停用技能迁入禁用目录，可先启用再停用。同一 id 在生效与禁用目录同时存在时生效目录优先并告警。

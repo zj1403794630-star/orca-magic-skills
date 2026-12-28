@@ -1,19 +1,30 @@
 // Runs src/worker.ts's activate(orca) over a mock host, pointed at temp fixture directories
 // through the `sp.config` storage key, with real files on disk. Every write operation goes
-// through proposal.create -> proposal.publish (or proposal.discard).
+// through proposal.create -> proposal.publish (or proposal.discard). Responses are slim:
+// contents, versions, diffs and proposal previews are fetched lazily in bounded pages.
 import * as fs from 'node:fs'
 import * as path from 'node:path'
-import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import { createTempWorkspace, type TempWorkspace } from './test-fixtures'
 import { serializeSkillFile } from './core/text'
+import type { VersionSummary } from './types'
 import * as worker from './worker'
 
 const COMMON_SCRIPT = '#!/bin/sh\necho common\n'
+const RESPONSE_LIMIT = 262_144
+
+function jsonBytes(value: unknown): number {
+  return new TextEncoder().encode(JSON.stringify(value)).length
+}
 
 async function mountOn(ws: TempWorkspace) {
   const host = mockHost({
     storage: {
-      'sp.config': { botsDir: ws.botsDir, globalSkillsDir: ws.globalSkillsDir }
+      'sp.config': {
+        botsDir: ws.botsDir,
+        globalSkillsDir: ws.globalSkillsDir,
+        blobDir: path.join(ws.root, 'blob-store')
+      }
     }
   })
   const instance = await mountWorker(worker, { host })
@@ -30,6 +41,35 @@ async function withWorkspace(run: (ws: TempWorkspace) => Promise<void>): Promise
 }
 
 const codeOf = (error: unknown) => (error as { code?: string }).code
+
+async function versionsOf(instance: TestWorker, id: string): Promise<VersionSummary[]> {
+  const out: VersionSummary[] = []
+  let offset = 0
+  for (;;) {
+    const page = await instance.request('history.versions', { id, offset, limit: 20 })
+    out.push(...page.versions)
+    if (!page.hasMore) break
+    offset += page.versions.length
+  }
+  return out
+}
+
+async function contentOf(instance: TestWorker, id: string, filePath = 'SKILL.md'): Promise<string> {
+  let offset = 0
+  let text = ''
+  for (;;) {
+    const chunk = await instance.request('skills.fileContent', {
+      id,
+      path: filePath,
+      offset,
+      limit: 32_000
+    })
+    text += chunk.content
+    if (!chunk.hasMore) break
+    offset += chunk.content.length
+  }
+  return text
+}
 
 test('refresh scans active + disabled skills, builds whole-tree baselines, sharing and relations', async () => {
   await withWorkspace(async (ws) => {
@@ -50,7 +90,6 @@ test('refresh scans active + disabled skills, builds whole-tree baselines, shari
     const sharedDir = ws.addSkill({ scope: 'global' }, 'shared', { content: sharedContent })
     ws.writeFile(sharedDir, 'scripts/common.sh', COMMON_SCRIPT)
 
-    // A skill already parked in the sibling skills-disabled directory.
     const parkedDir = ws.addSkill({ scope: 'global' }, 'parked', {
       name: 'parked',
       description: '停用技能'
@@ -66,7 +105,7 @@ test('refresh scans active + disabled skills, builds whole-tree baselines, shari
     ws.addSkill({ scope: 'bot', botId: 'bot-3' }, 'local-b', { name: 'local-b' })
     ws.addSkill({ scope: 'bot', botId: 'bot-3' }, 'overview', { content: overviewContent })
 
-    const { instance } = await mountOn(ws)
+    const { host, instance } = await mountOn(ws)
     const first = await instance.request('skills.refresh')
     assert.equal(first.baselineCreated, 6)
     assert.equal(first.externalRecorded, 0)
@@ -82,6 +121,12 @@ test('refresh scans active + disabled skills, builds whole-tree baselines, shari
       ]
     )
     assert.deepEqual(first.warnings, [])
+    assert.ok(jsonBytes(first) < RESPONSE_LIMIT)
+
+    // Snapshot contents live in the disk blob store, never in orca.storage (256 KiB per value).
+    const storageKeys = Object.keys(host.data().storage)
+    assert.equal(storageKeys.some((key) => key.startsWith('sp.blob.')), false)
+    assert.ok(fs.readdirSync(path.join(ws.root, 'blob-store')).length > 0)
 
     const parked = first.skills.find((skill) => skill.id === 'global/parked')
     assert.ok(parked)
@@ -89,6 +134,7 @@ test('refresh scans active + disabled skills, builds whole-tree baselines, shari
     assert.equal(parked.disabledLocation, 'disabled-dir')
     assert.equal(parked.dirPath, path.join(disabledRoot, 'parked'))
     assert.ok(parked.activeVersionId)
+    assert.equal(parked.activeVersionNumber, 1)
     const activeOverview = first.skills.find((skill) => skill.id === 'global/overview')
     assert.equal(activeOverview?.enabled, true)
     assert.equal(activeOverview?.disabledLocation, undefined)
@@ -118,7 +164,7 @@ test('refresh scans active + disabled skills, builds whole-tree baselines, shari
   })
 })
 
-test('edit proposals: draft isolation, risk checks, preview, publish and discard', async () => {
+test('edit proposals: slim detail, lazy content, preview, publish and discard', async () => {
   await withWorkspace(async (ws) => {
     const original = serializeSkillFile({ name: 'demo', description: '演示', body: 'line a\nline b\n' })
     const dir = ws.addSkill({ scope: 'global' }, 'demo', { content: original })
@@ -128,10 +174,16 @@ test('edit proposals: draft isolation, risk checks, preview, publish and discard
     await instance.request('skills.refresh')
 
     const initial = await instance.request('skills.detail', { id: 'global/demo' })
-    assert.equal(initial.versions.length, 1)
-    assert.equal(initial.versions[0].fileCount, 2)
     assert.equal(initial.summary.pendingProposalCount, 0)
-    const v1 = initial.versions[0]
+    assert.equal(initial.summary.activeVersionNumber, 1)
+    assert.equal(initial.resourceTotal, 1)
+    assert.equal('content' in initial, false)
+    assert.equal('versions' in initial, false)
+    assert.equal(await contentOf(instance, 'global/demo'), original)
+    const initialVersions = await versionsOf(instance, 'global/demo')
+    assert.equal(initialVersions.length, 1)
+    assert.equal(initialVersions[0].fileCount, 2)
+    const v1 = initialVersions[0]
 
     const edited = original.replace('line b', 'line B\nline c')
     const created = await instance.request('proposal.create', {
@@ -152,14 +204,18 @@ test('edit proposals: draft isolation, risk checks, preview, publish and discard
     assert.equal(summary.preview.valid, true)
     assert.equal(summary.preview.blocking, false)
     assert.deepEqual(summary.preview.issues, [])
-    assert.deepEqual(summary.preview.fileChanges.map((change) => change.path), ['SKILL.md'])
-    assert.match(summary.preview.fileChanges[0].diff?.unified ?? '', /\+line c/)
+    assert.deepEqual(summary.preview.fileStats, { added: 0, modified: 1, removed: 0 })
+    assert.equal(summary.preview.hasFileChanges, true)
+    assert.equal('fileChanges' in summary.preview, false)
     assert.equal(summary.note, '补充一行')
     assert.equal(refreshed.skills.find((skill) => skill.id === 'global/demo')?.pendingProposalCount, 1)
-    let detail = await instance.request('skills.detail', { id: 'global/demo' })
-    assert.equal(detail.versions.length, 1)
-    assert.equal(detail.content, original)
-    assert.equal(detail.summary.pendingProposalCount, 1)
+    assert.ok(jsonBytes(refreshed) < RESPONSE_LIMIT)
+
+    const preview = await instance.request('proposal.preview', { id: created.id })
+    assert.equal(preview.fileTotal, 1)
+    assert.deepEqual(preview.fileChanges.map((change) => change.path), ['SKILL.md'])
+    assert.match(preview.skillDiff?.unified ?? '', /\+line c/)
+    assert.equal(preview.hasMoreFiles, false)
 
     // Re-creating an edit proposal replaces the pending draft for the same skill.
     const replaced = await instance.request('proposal.create', {
@@ -173,7 +229,8 @@ test('edit proposals: draft isolation, risk checks, preview, publish and discard
     assert.equal(replaced.id, created.id)
     refreshed = await instance.request('skills.refresh')
     assert.equal(refreshed.proposals.length, 1)
-    assert.match(refreshed.proposals[0].preview.fileChanges[0].diff?.unified ?? '', /\+second draft/)
+    const replacedPreview = await instance.request('proposal.preview', { id: replaced.id })
+    assert.match(replacedPreview.skillDiff?.unified ?? '', /\+second draft/)
 
     // Invalid proposals are refused at creation.
     await assert.rejects(
@@ -252,15 +309,18 @@ test('edit proposals: draft isolation, risk checks, preview, publish and discard
       event: 'skills.changed',
       payload: { reason: 'proposal-publish' }
     })
-    detail = await instance.request('skills.detail', { id: 'global/demo' })
-    assert.equal(detail.content, edited)
-    assert.equal(detail.versions.length, 2)
-    assert.equal(detail.versions[1].origin, 'publish')
-    assert.equal(detail.versions[1].note, '补充一行')
-    assert.equal(detail.versions[1].id, published.versionId)
-    assert.equal(detail.versions[1].fileCount, 2)
+    const detail = await instance.request('skills.detail', { id: 'global/demo' })
     assert.equal(detail.summary.activeVersionId, published.versionId)
+    assert.equal(detail.summary.activeVersionNumber, 2)
     assert.equal(detail.summary.pendingProposalCount, 0)
+    assert.equal(await contentOf(instance, 'global/demo'), edited)
+    const versions = await versionsOf(instance, 'global/demo')
+    assert.equal(versions.length, 2)
+    assert.equal(versions[0].origin, 'publish')
+    assert.equal(versions[0].note, '补充一行')
+    assert.equal(versions[0].id, published.versionId)
+    assert.equal(versions[0].fileCount, 2)
+    assert.equal(versions[1].id, v1.id)
     assert.equal(published.backupVersionId, undefined)
     await assert.rejects(
       instance.request('proposal.publish', { id: publishDraft.id, note: '' }),
@@ -273,7 +333,10 @@ test('edit proposals: draft isolation, risk checks, preview, publish and discard
     })
     assert.equal(diff.diff.identical, false)
     assert.match(diff.diff.unified, /\+line c/)
-    assert.ok(diff.fileChanges.some((change) => change.path === 'SKILL.md' && change.type === 'modified'))
+    assert.deepEqual(diff.fileStats, { added: 0, modified: 1, removed: 0 })
+    assert.equal(diff.fileChanges.length, 1)
+    assert.equal(diff.fileChanges[0].path, 'SKILL.md')
+    assert.equal(diff.fileChanges[0].diffOmitted, true)
 
     // A draft based on an older tree is invalidated when any resource file changes.
     const staleDraft = await instance.request('proposal.create', {
@@ -300,7 +363,7 @@ test('edit proposals: draft isolation, risk checks, preview, publish and discard
   })
 })
 
-test('whole-directory snapshots, file-level diff and rollback proposals restore scripts, notes and binary assets', async () => {
+test('whole-directory snapshots, paged diffs and rollback proposals restore scripts, notes and binary assets', async () => {
   await withWorkspace(async (ws) => {
     const original = serializeSkillFile({ name: 'demo', description: '演示', body: 'line a\nline b\n' })
     const edited = original.replace('line b', 'line B\nline c')
@@ -316,9 +379,7 @@ test('whole-directory snapshots, file-level diff and rollback proposals restore 
     await instance.request('skills.refresh')
 
     let detail = await instance.request('skills.detail', { id: 'global/demo' })
-    assert.equal(detail.versions.length, 1)
-    assert.equal(detail.versions[0].fileCount, 4)
-    assert.equal(detail.summary.activeVersionId, detail.versions[0].id)
+    assert.equal(detail.resourceTotal, 3)
     assert.deepEqual(
       detail.resources.map((resource) => resource.path),
       ['assets/logo.bin', 'notes/guide.md', 'scripts/run.sh']
@@ -327,8 +388,11 @@ test('whole-directory snapshots, file-level diff and rollback proposals restore 
       detail.resources.find((resource) => resource.path === 'assets/logo.bin')?.encoding,
       'base64'
     )
-    assert.equal(detail.pendingFileChanges.length, 0)
-    const v1 = detail.versions[0]
+    assert.equal(detail.pendingChange, false)
+    let versions = await versionsOf(instance, 'global/demo')
+    assert.equal(versions.length, 1)
+    assert.equal(versions[0].fileCount, 4)
+    const v1 = versions[0]
 
     // Publish an edit proposal: whole-tree version keeps scripts/notes/binary untouched.
     const editProposal = await instance.request('proposal.create', {
@@ -340,9 +404,8 @@ test('whole-directory snapshots, file-level diff and rollback proposals restore 
       note: '发布新版本'
     })
     const published = await instance.request('proposal.publish', { id: editProposal.id, note: '' })
-    detail = await instance.request('skills.detail', { id: 'global/demo' })
-    assert.equal(detail.versions.length, 2)
-    const v2 = detail.versions[1]
+    versions = await versionsOf(instance, 'global/demo')
+    const v2 = versions[0]
     assert.equal(v2.id, published.versionId)
     assert.equal(v2.origin, 'publish')
     assert.equal(v2.fileCount, 4)
@@ -356,16 +419,47 @@ test('whole-directory snapshots, file-level diff and rollback proposals restore 
     ws.writeFile(dir, 'extra/new.txt', 'added later\n')
     const changedBytes = new Uint8Array([0, 9, 9, 255, 254])
     fs.writeFileSync(path.join(dir, 'assets', 'logo.bin'), changedBytes)
+
+    // Before refresh: slim detail flags + lazy pending diff page expose the unrecorded changes.
+    detail = await instance.request('skills.detail', { id: 'global/demo' })
+    assert.equal(detail.pendingChange, true)
+    assert.equal(detail.pendingFileCount, 4)
+    assert.equal(detail.pendingResourcesChanged, true)
+    const pendingPage = await instance.request('skills.pendingDiff', {
+      id: 'global/demo',
+      fileOffset: 0,
+      fileLimit: 15
+    })
+    assert.equal(pendingPage.pendingChange, true)
+    assert.equal(pendingPage.diff, null)
+    assert.deepEqual(pendingPage.fileStats, { added: 1, modified: 2, removed: 1 })
+    assert.deepEqual(
+      pendingPage.fileChanges.map((change) => `${change.type}:${change.path}`),
+      [
+        'modified:assets/logo.bin',
+        'added:extra/new.txt',
+        'removed:notes/guide.md',
+        'modified:scripts/run.sh'
+      ]
+    )
+    assert.match(
+      pendingPage.fileChanges.find((change) => change.path === 'scripts/run.sh')?.diff?.unified ?? '',
+      /\+echo v2/
+    )
+    assert.equal(pendingPage.fileChanges.find((change) => change.path === 'assets/logo.bin')?.binary, true)
+
     const refreshed = await instance.request('skills.refresh')
     assert.equal(refreshed.externalRecorded, 1)
-    detail = await instance.request('skills.detail', { id: 'global/demo' })
-    assert.equal(detail.versions.length, 3)
-    const v3 = detail.versions[2]
+    versions = await versionsOf(instance, 'global/demo')
+    assert.equal(versions.length, 3)
+    const v3 = versions[0]
     assert.equal(v3.origin, 'external')
     assert.match(v3.note, /SKILL\.md 未变/)
     assert.match(v3.note, /文件变化：新增 1、修改 2、删除 1/)
     assert.equal(v3.fileCount, 4)
+    detail = await instance.request('skills.detail', { id: 'global/demo' })
     assert.equal(detail.summary.activeVersionId, v3.id)
+    assert.equal(detail.pendingChange, false)
 
     // File-level diff between publish version and external version (SKILL.md unchanged).
     const treeDiff = await instance.request('history.diff', {
@@ -374,6 +468,7 @@ test('whole-directory snapshots, file-level diff and rollback proposals restore 
       to: v3.id
     })
     assert.equal(treeDiff.diff.identical, true)
+    assert.deepEqual(treeDiff.fileStats, { added: 1, modified: 2, removed: 1 })
     assert.deepEqual(
       treeDiff.fileChanges.map((change) => `${change.type}:${change.path}`),
       [
@@ -390,20 +485,29 @@ test('whole-directory snapshots, file-level diff and rollback proposals restore 
     assert.equal(binaryChange?.binary, true)
     assert.equal(binaryChange?.diff, undefined)
 
-    // Rollback is also a proposal with a full-tree preview.
+    // Rollback is also a proposal; its full preview is paged lazily.
     const rollbackProposal = await instance.request('proposal.create', {
       kind: 'rollback',
       skillId: 'global/demo',
       versionId: v1.id,
       note: '回到基线'
     })
-    let withProposals = await instance.request('skills.refresh')
+    const withProposals = await instance.request('skills.refresh')
     const rollbackSummary = withProposals.proposals.find((item) => item.id === rollbackProposal.id)
     assert.ok(rollbackSummary)
     assert.equal(rollbackSummary.preview.valid, true)
     assert.equal(rollbackSummary.preview.blocking, false)
+    assert.deepEqual(rollbackSummary.preview.fileStats, { added: 1, modified: 3, removed: 1 })
+    assert.ok(jsonBytes(withProposals) < RESPONSE_LIMIT)
+    const rollbackPreview = await instance.request('proposal.preview', {
+      id: rollbackProposal.id,
+      fileOffset: 0,
+      fileLimit: 15
+    })
+    assert.equal(rollbackPreview.fileTotal, 5)
+    assert.equal(rollbackPreview.hasMoreFiles, false)
     assert.deepEqual(
-      rollbackSummary.preview.fileChanges.map((change) => `${change.type}:${change.path}`),
+      rollbackPreview.fileChanges.map((change) => `${change.type}:${change.path}`),
       [
         'modified:SKILL.md',
         'modified:assets/logo.bin',
@@ -412,6 +516,7 @@ test('whole-directory snapshots, file-level diff and rollback proposals restore 
         'modified:scripts/run.sh'
       ]
     )
+    assert.match(rollbackPreview.skillDiff?.unified ?? '', /-line B/)
     assert.equal(fs.readFileSync(path.join(dir, 'SKILL.md'), 'utf8'), edited)
 
     // Unrecorded changes right before publish are auto-preserved by the publish snapshot.
@@ -424,7 +529,6 @@ test('whole-directory snapshots, file-level diff and rollback proposals restore 
     assert.equal(rolled.kind, 'rollback')
     assert.ok(rolled.backupVersionId)
     assert.ok(rolled.versionId)
-    // Whole directory back to v1: SKILL.md, scripts, notes and binary restored; added files removed.
     assert.equal(fs.readFileSync(path.join(dir, 'SKILL.md'), 'utf8'), original)
     assert.equal(fs.readFileSync(path.join(dir, 'scripts', 'run.sh'), 'utf8'), 'echo v1\n')
     assert.equal(fs.readFileSync(path.join(dir, 'notes', 'guide.md'), 'utf8'), 'guide v1\n')
@@ -432,17 +536,17 @@ test('whole-directory snapshots, file-level diff and rollback proposals restore 
     assert.equal(fs.existsSync(path.join(dir, 'extra', 'new.txt')), false)
     assert.equal(fs.existsSync(path.join(dir, 'extra')), false)
     assert.equal(fs.existsSync(path.join(dir, 'stray')), false)
+    versions = await versionsOf(instance, 'global/demo')
+    const origins = versions.map((version) => version.origin)
+    assert.equal(origins[1], 'backup')
+    assert.equal(origins[0], 'rollback')
+    assert.equal(versions[0].id, rolled.versionId)
+    assert.equal(versions[0].treeHash, v1.treeHash)
+    assert.equal(versions[0].note, '回到基线')
+    assert.equal(versions[0].fileCount, 4)
     detail = await instance.request('skills.detail', { id: 'global/demo' })
-    const origins = detail.versions.map((version) => version.origin)
-    assert.equal(origins[origins.length - 1], 'rollback')
-    assert.equal(origins[origins.length - 2], 'backup')
-    assert.equal(detail.versions[detail.versions.length - 1].id, rolled.versionId)
-    assert.equal(detail.versions[detail.versions.length - 1].treeHash, v1.treeHash)
-    assert.equal(detail.versions[detail.versions.length - 1].note, '回到基线')
-    assert.equal(detail.versions[detail.versions.length - 1].fileCount, 4)
     assert.equal(detail.summary.activeVersionId, rolled.versionId)
-    withProposals = await instance.request('skills.refresh')
-    assert.deepEqual(withProposals.proposals, [])
+    assert.equal(detail.pendingChange, false)
 
     // A rollback proposal whose target already matches the current tree is invalid and refused.
     const sameProposal = await instance.request('proposal.create', {
@@ -451,8 +555,8 @@ test('whole-directory snapshots, file-level diff and rollback proposals restore 
       versionId: v1.id,
       note: ''
     })
-    withProposals = await instance.request('skills.refresh')
-    const sameSummary = withProposals.proposals.find((item) => item.id === sameProposal.id)
+    const withSame = await instance.request('skills.refresh')
+    const sameSummary = withSame.proposals.find((item) => item.id === sameProposal.id)
     assert.equal(sameSummary?.preview.valid, false)
     assert.match(sameSummary?.preview.staleReason ?? '', /当前目录内容与该版本一致/)
     await assert.rejects(
@@ -468,6 +572,7 @@ test('whole-directory snapshots, file-level diff and rollback proposals restore 
       to: 'current'
     })
     assert.equal(liveDiff.diff.identical, true)
+    assert.equal(liveDiff.fileTotal, 0)
     assert.deepEqual(liveDiff.fileChanges, [])
     assert.deepEqual(instance.refusals, [])
     await instance.deactivate()
@@ -521,12 +626,11 @@ test('disable/enable proposals move the whole directory to skills-disabled and s
     assert.equal(demo?.disabledLocation, 'disabled-dir')
     assert.equal(demo?.dirPath, disabledPath)
     assert.equal(refreshed.proposals.length, 0)
-    let detail = await instance.request('skills.detail', { id: 'global/demo' })
-    assert.equal(detail.versions[detail.versions.length - 1].origin, 'disable')
-    assert.equal(detail.versions[detail.versions.length - 1].note, '暂时停用')
-    assert.equal(detail.summary.activeVersionId, detail.versions[detail.versions.length - 1].id)
+    let versions = await versionsOf(instance, 'global/demo')
+    assert.equal(versions[0].origin, 'disable')
+    assert.equal(versions[0].note, '暂时停用')
+    assert.equal(demo?.activeVersionId, versions[0].id)
 
-    // Cannot create a disable proposal for an already disabled skill.
     await assert.rejects(
       instance.request('proposal.create', { kind: 'disable', skillId: 'global/demo', note: '' }),
       (error: unknown) => codeOf(error) === 'invalid_params'
@@ -549,9 +653,9 @@ test('disable/enable proposals move the whole directory to skills-disabled and s
     demo = refreshed.skills.find((skill) => skill.id === 'global/demo')
     assert.equal(demo?.enabled, true)
     assert.equal(demo?.disabledLocation, undefined)
-    detail = await instance.request('skills.detail', { id: 'global/demo' })
-    assert.equal(detail.versions[detail.versions.length - 1].origin, 'enable')
-    assert.equal(detail.summary.activeVersionId, detail.versions[detail.versions.length - 1].id)
+    versions = await versionsOf(instance, 'global/demo')
+    assert.equal(versions[0].origin, 'enable')
+    assert.equal(demo?.activeVersionId, versions[0].id)
 
     // Legacy SKILL.md.disabled skill can be enabled through a proposal (renames the file back).
     const legacyProposal = await instance.request('proposal.create', {
@@ -643,8 +747,11 @@ test('create, share, delete and restore proposals publish only after confirmatio
     let createSummary = refreshed.proposals.find((item) => item.id === createProposal.id)
     assert.ok(createSummary)
     assert.equal(createSummary.preview.valid, true)
-    assert.equal(createSummary.preview.contentPreview?.includes('name: 新技能'), true)
-    assert.deepEqual(createSummary.preview.fileChanges.map((change) => change.type), ['added'])
+    assert.equal(createSummary.preview.hasContentPreview, true)
+    assert.deepEqual(createSummary.preview.fileStats, { added: 1, modified: 0, removed: 0 })
+    const createPreview = await instance.request('proposal.preview', { id: createProposal.id })
+    assert.match(createPreview.contentPreview ?? '', /name: 新技能/)
+    assert.deepEqual(createPreview.fileChanges.map((change) => change.type), ['added'])
     assert.equal(fs.existsSync(path.join(ws.globalSkillsDir, 'new-skill')), false)
     const created = await instance.request('proposal.publish', { id: createProposal.id, note: '' })
     assert.ok(created.versionId)
@@ -653,8 +760,8 @@ test('create, share, delete and restore proposals publish only after confirmatio
     const newSkill = refreshed.skills.find((skill) => skill.id === 'global/new-skill')
     assert.equal(newSkill?.name, '新技能')
     assert.equal(newSkill?.description, '提案创建')
-    const newDetail = await instance.request('skills.detail', { id: 'global/new-skill' })
-    assert.equal(newDetail.versions[0].origin, 'create')
+    const newVersions = await versionsOf(instance, 'global/new-skill')
+    assert.equal(newVersions[0].origin, 'create')
     await assert.rejects(
       instance.request('proposal.create', { kind: 'create', scope: 'global', dirName: 'new-skill' }),
       (error: unknown) => codeOf(error) === 'conflict'
@@ -710,8 +817,11 @@ test('create, share, delete and restore proposals publish only after confirmatio
     refreshed = await instance.request('skills.refresh')
     let shareSummary = refreshed.proposals.find((item) => item.id === copyProposal.id)
     assert.equal(shareSummary?.preview.valid, true)
+    assert.deepEqual(shareSummary?.preview.fileStats, { added: 2, modified: 0, removed: 0 })
+    const copyPreview = await instance.request('proposal.preview', { id: copyProposal.id })
+    assert.equal(copyPreview.fileTotal, 2)
     assert.equal(
-      shareSummary?.preview.fileChanges.some((change) => change.path === 'scripts/run.sh' && change.type === 'added'),
+      copyPreview.fileChanges.some((change) => change.path === 'scripts/run.sh' && change.type === 'added'),
       true
     )
     assert.equal(fs.existsSync(path.join(ws.botsDir, 'bot-1', 'skills', 'source-skill')), false)
@@ -735,6 +845,7 @@ test('create, share, delete and restore proposals publish only after confirmatio
     shareSummary = refreshed.proposals.find((item) => item.id === linkProposal.id)
     assert.equal(shareSummary?.preview.valid, true)
     assert.equal(shareSummary?.preview.details.some((line) => line.includes('软链接')), true)
+    assert.deepEqual(shareSummary?.preview.fileStats, { added: 0, modified: 0, removed: 0 })
     await instance.request('proposal.publish', { id: linkProposal.id, note: '' })
     refreshed = await instance.request('skills.refresh')
     target = refreshed.skills.find((skill) => skill.id === 'bot/bot-2/source-skill')
@@ -810,20 +921,287 @@ test('create, share, delete and restore proposals publish only after confirmatio
     refreshed = await instance.request('skills.refresh')
     assert.equal(refreshed.trash.length, 0)
     const restoredDetail = await instance.request('skills.detail', { id: 'global/source-skill' })
-    const origins = restoredDetail.versions.map((version) => version.origin)
+    const restoredVersions = await versionsOf(instance, 'global/source-skill')
+    const origins = restoredVersions.map((version) => version.origin)
     assert.ok(origins.includes('delete'))
     assert.ok(origins.includes('restore'))
-    assert.equal(origins[origins.length - 1], 'restore')
+    assert.equal(origins[0], 'restore')
     assert.equal(restoredDetail.summary.activeVersionId, restored.versionId)
-    assert.equal(restoredDetail.versions[restoredDetail.versions.length - 1].note, '从回收站恢复')
-    assert.equal(restoredDetail.versions[restoredDetail.versions.length - 2].origin, 'delete')
-    assert.equal(restoredDetail.versions[restoredDetail.versions.length - 2].note, '清理重复技能')
+    assert.equal(restoredVersions[0].note, '从回收站恢复')
+    assert.equal(restoredVersions[1].origin, 'delete')
+    assert.equal(restoredVersions[1].note, '清理重复技能')
 
-    // Restoring a missing trash id is refused.
     await assert.rejects(
       instance.request('proposal.create', { kind: 'restore', trashId: 'missing-trash' }),
       (error: unknown) => codeOf(error) === 'not_found'
     )
+    assert.deepEqual(instance.refusals, [])
+    await instance.deactivate()
+  })
+})
+
+test('large skill (300+ files, >256 KiB binary, big diffs): every panel response stays under 262144 bytes', async () => {
+  await withWorkspace(async (ws) => {
+    // SKILL.md bigger than one content page (forces lazy paging).
+    const bigBody = ['# big-skill', ''].concat(
+      Array.from({ length: 2200 }, (_, i) => `line ${i + 1}: ${'内容内容内容'.repeat(2)}`)
+    ).join('\n')
+    const skillContent = serializeSkillFile({
+      name: 'big-skill',
+      description: '大数据测试技能',
+      body: `${bigBody}\n`
+    })
+    assert.ok(skillContent.length > 32_000)
+    const dir = ws.addSkill({ scope: 'global' }, 'big-skill', { content: skillContent })
+    const expectedResources = 321
+    for (let i = 0; i < 320; i++) {
+      const folder = `files/${String(Math.floor(i / 20)).padStart(2, '0')}`
+      ws.writeFile(dir, `${folder}/file-${String(i).padStart(3, '0')}.txt`, `resource ${i} ${'x'.repeat(20)}\n`)
+    }
+    // A binary file whose base64 blob is larger than Orca's 256 KiB per-value storage limit.
+    const hugeBytes = new Uint8Array(320 * 1024)
+    for (let i = 0; i < hugeBytes.length; i++) hugeBytes[i] = i % 251
+    fs.mkdirSync(path.join(dir, 'assets'), { recursive: true })
+    fs.writeFileSync(path.join(dir, 'assets', 'huge.bin'), hugeBytes)
+
+    const { host, instance } = await mountOn(ws)
+
+    // 1) Refresh payload stays small and blobs are stored on disk (not in orca.storage).
+    const refreshed = await instance.request('skills.refresh')
+    const refreshBytes = jsonBytes(refreshed)
+    assert.ok(refreshBytes < RESPONSE_LIMIT, `refresh bytes ${refreshBytes}`)
+    assert.ok(refreshBytes < 100_000, `expected a slim refresh, got ${refreshBytes}`)
+    const storageKeys = Object.keys(host.data().storage)
+    assert.equal(storageKeys.some((key) => key.startsWith('sp.blob.')), false)
+    const blobFiles = fs.readdirSync(path.join(ws.root, 'blob-store'))
+    assert.ok(blobFiles.length >= expectedResources + 1)
+    const largeBlobOnDisk = blobFiles.some(
+      (file) => fs.statSync(path.join(ws.root, 'blob-store', file)).size > RESPONSE_LIMIT
+    )
+    assert.equal(largeBlobOnDisk, true)
+
+    // 2) Slim detail + paged resource manifest.
+    const detail = await instance.request('skills.detail', { id: 'global/big-skill' })
+    assert.ok(jsonBytes(detail) < RESPONSE_LIMIT)
+    assert.equal(detail.resourceTotal, expectedResources)
+    assert.equal(detail.resources.length, 30)
+    assert.equal(detail.hasMoreResources, true)
+    assert.equal(detail.summary.activeVersionNumber, 1)
+    const seenFiles = [...detail.resources]
+    let fileOffset = detail.resources.length
+    let maxFilesPage = jsonBytes(detail)
+    for (;;) {
+      const page = await instance.request('skills.files', {
+        id: 'global/big-skill',
+        offset: fileOffset,
+        limit: 50
+      })
+      maxFilesPage = Math.max(maxFilesPage, jsonBytes(page))
+      seenFiles.push(...page.files)
+      fileOffset += page.files.length
+      if (!page.hasMore) break
+    }
+    assert.equal(seenFiles.length, expectedResources)
+    assert.equal(seenFiles.some((file) => file.path === 'assets/huge.bin'), true)
+    assert.ok(maxFilesPage < RESPONSE_LIMIT)
+
+    // 3) Paged SKILL.md content and large binary content.
+    const contentChunks: number[] = []
+    let assembled = ''
+    let offset = 0
+    for (;;) {
+      const chunk = await instance.request('skills.fileContent', {
+        id: 'global/big-skill',
+        path: 'SKILL.md',
+        offset,
+        limit: 32_000
+      })
+      contentChunks.push(jsonBytes(chunk))
+      assembled += chunk.content
+      if (!chunk.hasMore) break
+      offset += chunk.content.length
+    }
+    assert.equal(assembled, skillContent)
+    assert.ok(contentChunks.length >= 2)
+    assert.ok(Math.max(...contentChunks) < RESPONSE_LIMIT)
+
+    const binaryFirst = await instance.request('skills.fileContent', {
+      id: 'global/big-skill',
+      path: 'assets/huge.bin',
+      offset: 0,
+      limit: 32_000
+    })
+    assert.equal(binaryFirst.encoding, 'base64')
+    assert.equal(binaryFirst.content.length, 32_000)
+    assert.equal(binaryFirst.hasMore, true)
+    assert.ok(binaryFirst.totalLength > RESPONSE_LIMIT)
+    assert.ok(jsonBytes(binaryFirst) < RESPONSE_LIMIT)
+
+    // 4) Fresh baseline version metadata pages.
+    const versionsPage = await instance.request('history.versions', {
+      id: 'global/big-skill',
+      offset: 0,
+      limit: 20
+    })
+    assert.equal(versionsPage.total, 1)
+    assert.equal(versionsPage.hasMore, false)
+    assert.ok(jsonBytes(versionsPage) < RESPONSE_LIMIT)
+    const firstVersionId = versionsPage.versions[0].id
+    const skillTreeHash = versionsPage.versions[0].treeHash
+
+    // 5) Modify 50 files, delete 10, add 5 (plus modify the huge binary) -> external version.
+    const changedFiles: string[] = []
+    for (let i = 0; i < 50; i++) {
+      const folder = `files/${String(Math.floor(i / 20)).padStart(2, '0')}`
+      const file = `${folder}/file-${String(i).padStart(3, '0')}.txt`
+      changedFiles.push(file)
+      const lines = Array.from({ length: 40 }, (_, n) => `changed ${i}-${n} ${'y'.repeat(48)}`).join('\n')
+      ws.writeFile(dir, file, `${lines}\n`)
+    }
+    for (let i = 300; i < 310; i++) {
+      fs.rmSync(path.join(dir, `files/${String(Math.floor(i / 20)).padStart(2, '0')}/file-${String(i).padStart(3, '0')}.txt`))
+    }
+    for (let i = 0; i < 5; i++) {
+      ws.writeFile(dir, `files/extra/new-${i}.txt`, `new file ${i}\n`)
+    }
+    const changedHugeBytes = new Uint8Array(hugeBytes)
+    changedHugeBytes[5] = 7
+    fs.writeFileSync(path.join(dir, 'assets', 'huge.bin'), changedHugeBytes)
+
+    const refreshed2 = await instance.request('skills.refresh')
+    assert.equal(refreshed2.externalRecorded, 1)
+    assert.ok(jsonBytes(refreshed2) < RESPONSE_LIMIT)
+    const versions2 = await instance.request('history.versions', {
+      id: 'global/big-skill',
+      offset: 0,
+      limit: 20
+    })
+    assert.equal(versions2.total, 2)
+    const externalVersionId = versions2.versions[0].id
+    assert.equal(versions2.versions[0].origin, 'external')
+
+    // 6) Page through history.diff between baseline and external version: every page is bounded.
+    const diffPages: { bytes: number; count: number; hasMore: boolean }[] = []
+    const collectedDiffPaths: string[] = []
+    let diffOffset = 0
+    for (;;) {
+      const page = await instance.request('history.diff', {
+        id: 'global/big-skill',
+        from: firstVersionId,
+        to: externalVersionId,
+        fileOffset: diffOffset,
+        fileLimit: 40
+      })
+      const bytes = jsonBytes(page)
+      assert.ok(bytes < RESPONSE_LIMIT, `history.diff page bytes ${bytes}`)
+      diffPages.push({ bytes, count: page.fileChanges.length, hasMore: page.hasMoreFiles })
+      assert.equal(page.fileTotal, 66)
+      assert.deepEqual(page.fileStats, { added: 5, modified: 51, removed: 10 })
+      assert.equal(page.diff.identical, true)
+      collectedDiffPaths.push(...page.fileChanges.map((change) => change.path))
+      diffOffset += page.fileChanges.length
+      if (!page.hasMoreFiles) break
+    }
+    assert.equal(new Set(collectedDiffPaths).size, 66)
+    assert.ok(diffPages.length >= 2)
+    assert.ok(diffPages.every((entry) => entry.bytes < RESPONSE_LIMIT))
+
+    // 7) Modify 60 more files without refresh -> pending diff pages stay bounded.
+    for (let i = 50; i < 110; i++) {
+      const folder = `files/${String(Math.floor(i / 20)).padStart(2, '0')}`
+      const file = `${folder}/file-${String(i).padStart(3, '0')}.txt`
+      if (!fs.existsSync(path.join(dir, file))) continue
+      ws.writeFile(dir, file, `pending ${i} ${'z'.repeat(200)}\n`)
+    }
+    const pendingDetail = await instance.request('skills.detail', { id: 'global/big-skill' })
+    assert.equal(pendingDetail.pendingChange, true)
+    assert.ok(pendingDetail.pendingFileCount >= 50)
+    const pendingPages: number[] = []
+    let pendingOffset = 0
+    let pendingSeen = 0
+    for (;;) {
+      const page = await instance.request('skills.pendingDiff', {
+        id: 'global/big-skill',
+        fileOffset: pendingOffset,
+        fileLimit: 40
+      })
+      const bytes = jsonBytes(page)
+      assert.ok(bytes < RESPONSE_LIMIT, `pendingDiff page bytes ${bytes}`)
+      pendingPages.push(bytes)
+      pendingSeen += page.fileChanges.length
+      pendingOffset += page.fileChanges.length
+      if (!page.hasMoreFiles) break
+    }
+    assert.equal(pendingSeen, pendingDetail.pendingFileCount)
+    assert.ok(pendingPages.every((bytes) => bytes < RESPONSE_LIMIT))
+
+    // 8) Rollback proposal summary is tiny in refresh; its full preview pages stay bounded.
+    const rollbackProposal = await instance.request('proposal.create', {
+      kind: 'rollback',
+      skillId: 'global/big-skill',
+      versionId: firstVersionId,
+      note: '回到基线'
+    })
+    const withProposal = await instance.request('skills.refresh')
+    assert.ok(jsonBytes(withProposal) < RESPONSE_LIMIT)
+    const proposalSummary = withProposal.proposals.find((item) => item.id === rollbackProposal.id)
+    assert.ok(proposalSummary)
+    assert.equal(proposalSummary.preview.valid, true)
+    assert.equal('fileChanges' in proposalSummary.preview, false)
+
+    const previewPages: number[] = []
+    const previewPaths = new Set<string>()
+    let previewOffset = 0
+    let previewTotal = 0
+    for (;;) {
+      const page = await instance.request('proposal.preview', {
+        id: rollbackProposal.id,
+        fileOffset: previewOffset,
+        fileLimit: 40
+      })
+      const bytes = jsonBytes(page)
+      assert.ok(bytes < RESPONSE_LIMIT, `proposal.preview page bytes ${bytes}`)
+      previewPages.push(bytes)
+      previewTotal = page.fileTotal
+      for (const change of page.fileChanges) previewPaths.add(change.path)
+      previewOffset += page.fileChanges.length
+      if (!page.hasMoreFiles) break
+    }
+    assert.equal(previewPaths.size, previewTotal)
+    assert.ok(previewTotal >= 66)
+    assert.ok(previewPages.every((bytes) => bytes < RESPONSE_LIMIT))
+
+    // 9) Publishing the rollback restores every file including the >256 KiB binary.
+    const rolled = await instance.request('proposal.publish', { id: rollbackProposal.id, note: '' })
+    assert.ok(rolled.versionId)
+    assert.deepEqual(
+      Array.from(fs.readFileSync(path.join(dir, 'assets', 'huge.bin'))),
+      Array.from(hugeBytes)
+    )
+    assert.equal(fs.readFileSync(path.join(dir, 'files/00/file-000.txt'), 'utf8'), `resource 0 ${'x'.repeat(20)}\n`)
+    assert.equal(fs.existsSync(path.join(dir, 'files/extra/new-0.txt')), false)
+    const finalRefresh = await instance.request('skills.refresh')
+    assert.ok(jsonBytes(finalRefresh) < RESPONSE_LIMIT)
+    const finalVersions = await instance.request('history.versions', {
+      id: 'global/big-skill',
+      offset: 0,
+      limit: 1
+    })
+    assert.equal(finalVersions.total, 4)
+    assert.equal(finalVersions.hasMore, true)
+    assert.equal(finalVersions.versions[0].origin, 'rollback')
+    const olderVersions = await instance.request('history.versions', {
+      id: 'global/big-skill',
+      offset: 1,
+      limit: 20
+    })
+    assert.ok(jsonBytes(olderVersions) < RESPONSE_LIMIT)
+    assert.equal(olderVersions.versions.length, 3)
+    assert.equal(olderVersions.versions[0].origin, 'external')
+    assert.equal(olderVersions.versions[1].origin, 'external')
+    assert.equal(olderVersions.versions[2].origin, 'baseline')
+    assert.equal(olderVersions.versions[1].treeHash === skillTreeHash, false)
+    assert.equal(olderVersions.versions[2].treeHash, skillTreeHash)
     assert.deepEqual(instance.refusals, [])
     await instance.deactivate()
   })

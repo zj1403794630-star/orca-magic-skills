@@ -1,6 +1,7 @@
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { memoryBlobStore, type MemoryBlobStore } from './core/blobStore'
 import type { StoreLike } from './core/history'
 import { byteLength, serializeSkillFile, sha256Text } from './core/text'
 import { computeTreeHash, normalizeTreeFiles } from './core/tree'
@@ -91,9 +92,10 @@ export function createTempWorkspace(): TempWorkspace {
   }
 }
 
-/** JSON-cloning in-memory stand-in for `orca.storage`. */
+/** JSON-cloning in-memory stand-in for `orca.storage` plus an in-memory blob store. */
 export class MemoryStore implements StoreLike {
   private readonly values = new Map<string, string>()
+  readonly blobs: MemoryBlobStore = memoryBlobStore()
 
   constructor(initial: Record<string, unknown> = {}) {
     for (const [key, value] of Object.entries(initial)) {

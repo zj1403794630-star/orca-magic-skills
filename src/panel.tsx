@@ -46,8 +46,10 @@ import type {
   CreateProposalInput,
   DiffResponse,
   FileChange,
+  PendingDiffPage,
   ProposalKind,
-  ProposalSummary,
+  ProposalListItem,
+  ProposalPreviewPage,
   RefreshResult,
   Relation,
   RelationType,
@@ -55,6 +57,7 @@ import type {
   ShareMode,
   SharingGroup,
   SkillDetail,
+  SkillResource,
   SkillSource,
   SkillSummary,
   TrashEntry,
@@ -75,6 +78,34 @@ const errorAtom = atom<string | null>(null)
 const noticeAtom = atom<string | null>(null)
 const confirmAtom = atom<ConfirmAction | null>(null)
 const publishNoteAtom = atom('')
+/** Set after a failed refresh; pauses automatic (event-driven) refreshes until a manual retry succeeds. */
+const refreshPausedAtom = atom(false)
+const skillContentAtom = atom<{ skillId: string; content: string; truncated: boolean } | null>(null)
+const skillContentLoadingAtom = atom(false)
+const skillResourcesAtom = atom<{
+  skillId: string
+  files: SkillResource[]
+  total: number
+  hasMore: boolean
+} | null>(null)
+const pendingDiffPageAtom = atom<PendingDiffPage | null>(null)
+const historyVersionsAtom = atom<{
+  skillId: string
+  versions: VersionSummary[]
+  total: number
+  hasMore: boolean
+  loadingMore: boolean
+} | null>(null)
+const historyDiffPageAtom = atom<{
+  skillId: string
+  response: DiffResponse
+  loadingMore: boolean
+  baseRef: string
+  targetRef: string
+} | null>(null)
+const proposalPreviewsAtom = atom<Record<string, ProposalPreviewPage>>('sp.proposalPreviews', {})
+const proposalPreviewOpenAtom = atom<Record<string, boolean>>('sp.proposalPreviewOpen', {})
+const proposalPreviewLoadingAtom = atom<string | null>(null)
 
 const selectedSkillIdAtom = atom<string | null>(null)
 const detailAtom = atom<SkillDetail | null>(null)
@@ -94,7 +125,6 @@ const historyDetailAtom = atom<SkillDetail | null>(null)
 const historyLoadingAtom = atom(false)
 const historyDiffBaseAtom = atom('')
 const historyDiffTargetAtom = atom('')
-const historyDiffAtom = atom<{ skillId: string; response: DiffResponse } | null>(null)
 const historyNoteVersionAtom = atom<string | null>(null)
 const historyNoteDraftAtom = atom('')
 const pendingNoteAtom = atom('')
@@ -262,7 +292,7 @@ function relationTone(type: RelationType): Tone {
   return RELATION_META[type].tone
 }
 
-function proposalTargetId(proposal: ProposalSummary): string | null {
+function proposalTargetId(proposal: ProposalListItem): string | null {
   if (proposal.kind === 'share') return proposal.sourceId
   if (proposal.kind === 'create') return null
   return proposal.skillId
@@ -353,6 +383,13 @@ function renderFileChangesList(fileChanges: FileChange[]): OrcaNode {
                   {change.newHash?.slice(0, 8)}），不显示行级 diff。
                 </Text>
               ) : null}
+              {change.type === 'modified' && change.diffOmitted && !change.binary ? (
+                <Text size="xs" muted>
+                  {change.path === 'SKILL.md'
+                    ? 'SKILL.md 行级差异见上方「SKILL.md 行级差异」。'
+                    : '行级差异已省略（文件过大或超出响应大小预算）。'}
+                </Text>
+              ) : null}
               {change.diff && !change.diff.identical ? (
                 <Collapsible
                   title={`${change.path} 行级差异`}
@@ -379,11 +416,32 @@ function renderFileChangesList(fileChanges: FileChange[]): OrcaNode {
 // Worker calls
 // ---------------------------------------------------------------------------
 
-async function refreshAll(options?: { silent?: boolean }): Promise<RefreshResult | null> {
+let refreshInFlight: Promise<RefreshResult | null> | null = null
+
+async function refreshAll(options?: {
+  silent?: boolean
+  manual?: boolean
+}): Promise<RefreshResult | null> {
+  const paused = read(refreshPausedAtom)
+  // After a failure, automatic (event-driven) refreshes stay off until a manual retry succeeds.
+  if (paused && !options?.manual) return read(stateAtom)
+  if (refreshInFlight) return options?.silent ? read(stateAtom) : refreshInFlight
+  const run = doRefreshAll(options).finally(() => {
+    refreshInFlight = null
+  })
+  refreshInFlight = run
+  return run
+}
+
+async function doRefreshAll(options?: {
+  silent?: boolean
+  manual?: boolean
+}): Promise<RefreshResult | null> {
   if (!options?.silent) set(refreshingAtom, true)
   const previous = read(stateAtom)
   try {
     const result = await plugin.request('skills.refresh')
+    set(refreshPausedAtom, false)
     set(stateAtom, result)
     set(errorAtom, null)
     set(initialLoadingAtom, false)
@@ -395,6 +453,9 @@ async function refreshAll(options?: { silent?: boolean }): Promise<RefreshResult
         set(selectedSkillIdAtom, null)
         set(detailAtom, null)
         set(editDraftAtom, null)
+        set(skillContentAtom, null)
+        set(skillResourcesAtom, null)
+        set(pendingDiffPageAtom, null)
       }
     } else if (previous === null && result.skills.length > 0) {
       const first = result.skills.find((skill) => skill.enabled) ?? result.skills[0]
@@ -406,7 +467,9 @@ async function refreshAll(options?: { silent?: boolean }): Promise<RefreshResult
     if (historyId && !result.skills.some((skill) => skill.id === historyId)) {
       set(historySkillIdAtom, null)
       set(historyDetailAtom, null)
-      set(historyDiffAtom, null)
+      set(historyVersionsAtom, null)
+      set(historyDiffPageAtom, null)
+      set(pendingDiffPageAtom, null)
     }
     const shareSrc = read(shareSourceAtom)
     if (shareSrc && !result.skills.some((skill) => skill.id === shareSrc)) {
@@ -425,7 +488,8 @@ async function refreshAll(options?: { silent?: boolean }): Promise<RefreshResult
     }
     return result
   } catch (error) {
-    set(errorAtom, `刷新失败：${describeError(error)}`)
+    set(refreshPausedAtom, true)
+    set(errorAtom, `刷新失败：${describeError(error)}。已停止自动重试，请检查后点击「重试」。`)
     set(initialLoadingAtom, false)
     return null
   } finally {
@@ -437,11 +501,76 @@ async function loadDetail(id: string, silent = false): Promise<void> {
   if (!silent) set(detailLoadingAtom, true)
   try {
     const detail = await plugin.request('skills.detail', { id })
-    if (read(selectedSkillIdAtom) === id) set(detailAtom, detail)
+    if (read(selectedSkillIdAtom) === id) {
+      set(detailAtom, detail)
+      set(skillResourcesAtom, {
+        skillId: id,
+        files: detail.resources,
+        total: detail.resourceTotal,
+        hasMore: detail.hasMoreResources
+      })
+      void loadSkillContent(id)
+    }
   } catch (error) {
     set(errorAtom, `读取技能详情失败：${describeError(error)}`)
   } finally {
     set(detailLoadingAtom, false)
+  }
+}
+
+async function loadSkillContent(id: string): Promise<void> {
+  const existing = read(skillContentAtom)
+  if (existing && existing.skillId === id) return
+  set(skillContentLoadingAtom, true)
+  try {
+    let offset = 0
+    let content = ''
+    let truncated = false
+    for (;;) {
+      const chunk = await plugin.request('skills.fileContent', {
+        id,
+        path: 'SKILL.md',
+        offset,
+        limit: 32_000
+      })
+      content += chunk.content
+      if (!chunk.hasMore) break
+      if (content.length >= 300_000 || chunk.content.length === 0) {
+        truncated = true
+        break
+      }
+      offset += chunk.content.length
+    }
+    if (read(selectedSkillIdAtom) === id) {
+      set(skillContentAtom, { skillId: id, content, truncated })
+    }
+  } catch (error) {
+    set(errorAtom, `读取 SKILL.md 内容失败：${describeError(error)}`)
+  } finally {
+    set(skillContentLoadingAtom, false)
+  }
+}
+
+async function loadMoreResources(skillId: string): Promise<void> {
+  const current = read(skillResourcesAtom)
+  if (!current || current.skillId !== skillId || !current.hasMore) return
+  try {
+    const page = await plugin.request('skills.files', {
+      id: skillId,
+      offset: current.files.length,
+      limit: 50
+    })
+    const latest = read(skillResourcesAtom)
+    if (latest && latest.skillId === skillId) {
+      set(skillResourcesAtom, {
+        skillId,
+        files: [...latest.files, ...page.files],
+        total: page.total,
+        hasMore: page.hasMore
+      })
+    }
+  } catch (error) {
+    set(errorAtom, `加载资源文件失败：${describeError(error)}`)
   }
 }
 
@@ -451,11 +580,22 @@ async function loadHistoryDetail(id: string, resetSelection: boolean): Promise<v
     const detail = await plugin.request('skills.detail', { id })
     if (read(historySkillIdAtom) !== id) return
     set(historyDetailAtom, detail)
+
+    const versionsPage = await plugin.request('history.versions', { id, offset: 0, limit: 20 })
+    if (read(historySkillIdAtom) !== id) return
+    set(historyVersionsAtom, {
+      skillId: id,
+      versions: versionsPage.versions,
+      total: versionsPage.total,
+      hasMore: versionsPage.hasMore,
+      loadingMore: false
+    })
+
     if (resetSelection) {
-      const versions = detail.versions
+      const versions = versionsPage.versions
       if (versions.length >= 2) {
-        set(historyDiffBaseAtom, versions[versions.length - 2].id)
-        set(historyDiffTargetAtom, versions[versions.length - 1].id)
+        set(historyDiffBaseAtom, versions[1].id)
+        set(historyDiffTargetAtom, versions[0].id)
       } else if (versions.length === 1) {
         set(historyDiffBaseAtom, versions[0].id)
         set(historyDiffTargetAtom, 'current')
@@ -463,14 +603,117 @@ async function loadHistoryDetail(id: string, resetSelection: boolean): Promise<v
         set(historyDiffBaseAtom, '')
         set(historyDiffTargetAtom, '')
       }
-      set(historyDiffAtom, null)
+      set(historyDiffPageAtom, null)
       set(historyNoteVersionAtom, null)
       set(pendingNoteAtom, '')
+    }
+
+    if (detail.pendingChange) {
+      await loadPendingDiff(id)
+    } else {
+      set(pendingDiffPageAtom, null)
     }
   } catch (error) {
     set(errorAtom, `读取版本历史失败：${describeError(error)}`)
   } finally {
     set(historyLoadingAtom, false)
+  }
+}
+
+async function loadMoreVersions(skillId: string): Promise<void> {
+  const current = read(historyVersionsAtom)
+  if (!current || current.skillId !== skillId || !current.hasMore || current.loadingMore) return
+  set(historyVersionsAtom, { ...current, loadingMore: true })
+  try {
+    const page = await plugin.request('history.versions', {
+      id: skillId,
+      offset: current.versions.length,
+      limit: 20
+    })
+    const latest = read(historyVersionsAtom)
+    if (latest && latest.skillId === skillId) {
+      set(historyVersionsAtom, {
+        skillId,
+        versions: [...latest.versions, ...page.versions],
+        total: page.total,
+        hasMore: page.hasMore,
+        loadingMore: false
+      })
+    }
+  } catch (error) {
+    const latest = read(historyVersionsAtom)
+    if (latest && latest.skillId === skillId) {
+      set(historyVersionsAtom, { ...latest, loadingMore: false })
+    }
+    set(errorAtom, `加载更多版本失败：${describeError(error)}`)
+  }
+}
+
+async function loadPendingDiff(skillId: string): Promise<void> {
+  try {
+    const page = await plugin.request('skills.pendingDiff', {
+      id: skillId,
+      fileOffset: 0,
+      fileLimit: 15
+    })
+    if (read(historySkillIdAtom) === skillId) set(pendingDiffPageAtom, page)
+  } catch (error) {
+    set(errorAtom, `检测差异失败：${describeError(error)}`)
+  }
+}
+
+async function loadMorePendingDiff(skillId: string): Promise<void> {
+  const current = read(pendingDiffPageAtom)
+  if (!current || current.id !== skillId || !current.hasMoreFiles) return
+  try {
+    const next = await plugin.request('skills.pendingDiff', {
+      id: skillId,
+      fileOffset: current.fileOffset + current.fileChanges.length,
+      fileLimit: current.fileLimit
+    })
+    const latest = read(pendingDiffPageAtom)
+    if (latest && latest.id === skillId) {
+      set(pendingDiffPageAtom, {
+        ...next,
+        fileChanges: [...latest.fileChanges, ...next.fileChanges],
+        fileOffset: latest.fileOffset
+      })
+    }
+  } catch (error) {
+    set(errorAtom, `加载更多差异失败：${describeError(error)}`)
+  }
+}
+
+async function loadProposalPreview(id: string, offset: number): Promise<boolean> {
+  set(proposalPreviewLoadingAtom, id)
+  set(errorAtom, null)
+  try {
+    const page = await plugin.request('proposal.preview', {
+      id,
+      fileOffset: offset,
+      fileLimit: 15
+    })
+    update(proposalPreviewsAtom, (previous) => {
+      const current = previous[id]
+      if (current && offset > 0) {
+        return {
+          ...previous,
+          [id]: {
+            ...page,
+            fileChanges: [...current.fileChanges, ...page.fileChanges],
+            fileOffset: current.fileOffset
+          }
+        }
+      }
+      return { ...previous, [id]: page }
+    })
+    update(proposalPreviewOpenAtom, (previous) => ({ ...previous, [id]: true }))
+    return true
+  } catch (error) {
+    set(errorAtom, `加载提案预览失败：${describeError(error)}`)
+    return false
+  } finally {
+    set(proposalPreviewLoadingAtom, null)
   }
 }
 
@@ -483,7 +726,7 @@ async function runRequest(
   try {
     const message = await action()
     if (message) set(noticeAtom, message)
-    await refreshAll({ silent: true })
+    await refreshAll({ silent: true, manual: true })
     const selected = read(selectedSkillIdAtom)
     if (selected) await loadDetail(selected, true)
     const historyId = read(historySkillIdAtom)
@@ -515,13 +758,15 @@ function selectSkill(id: string): void {
   set(selectedSkillIdAtom, id)
   set(editDraftAtom, null)
   set(detailAtom, null)
+  set(skillContentAtom, null)
+  set(skillResourcesAtom, null)
+  set(pendingDiffPageAtom, null)
   set(noticeAtom, null)
   set(confirmAtom, null)
   void loadDetail(id)
 }
 
-function startEdit(skill: SkillSummary): void {
-  const detail = read(detailAtom)
+async function startEdit(skill: SkillSummary): Promise<void> {
   const state = read(stateAtom)
   const pendingEdit = state?.proposals.find(
     (proposal) => proposal.kind === 'edit' && proposal.skillId === skill.id
@@ -537,12 +782,25 @@ function startEdit(skill: SkillSummary): void {
     set(confirmAtom, null)
     return
   }
-  const current = detail && detail.summary.id === skill.id ? detail : null
+  let loaded = read(skillContentAtom)
+  if (!loaded || loaded.skillId !== skill.id) {
+    await loadSkillContent(skill.id)
+    loaded = read(skillContentAtom)
+  }
+  if (!loaded || loaded.skillId !== skill.id) {
+    set(errorAtom, '读取 SKILL.md 内容失败，无法进入编辑。')
+    return
+  }
+  if (loaded.truncated) {
+    set(errorAtom, 'SKILL.md 内容过大（已超过 300000 字符上限并被截断），暂不支持在面板内编辑。')
+    return
+  }
+  const detail = read(detailAtom)
   set(editDraftAtom, {
     skillId: skill.id,
-    baseHash: current?.summary.hash ?? skill.hash,
-    baseTreeHash: current?.summary.treeHash ?? skill.treeHash,
-    content: current?.content ?? '',
+    baseHash: detail?.summary.hash ?? skill.hash,
+    baseTreeHash: detail?.summary.treeHash ?? skill.treeHash,
+    content: loaded.content,
     note: ''
   })
   set(confirmAtom, null)
@@ -567,8 +825,8 @@ async function submitEditProposal(): Promise<void> {
     set(errorAtom, `草稿未通过风险检查：${errors.map((issue) => issue.message).join('；')}`)
     return
   }
-  const detail = read(detailAtom)
-  const baseContent = detail?.summary.id === skill.id ? detail.content : ''
+  const loaded = read(skillContentAtom)
+  const baseContent = loaded && loaded.skillId === skill.id ? loaded.content : ''
   if (current.content === baseContent) {
     set(errorAtom, '内容与当前生效内容相同，无需生成草稿。')
     return
@@ -584,7 +842,7 @@ async function submitEditProposal(): Promise<void> {
   if (ok) set(editDraftAtom, null)
 }
 
-function requestPublishProposal(summary: ProposalSummary): void {
+async function requestPublishProposal(summary: ProposalListItem): Promise<void> {
   if (!summary.preview.valid || summary.preview.blocking) {
     set(
       errorAtom,
@@ -596,6 +854,10 @@ function requestPublishProposal(summary: ProposalSummary): void {
     return
   }
   set(errorAtom, null)
+  if (!read(proposalPreviewsAtom)[summary.id]) {
+    const loaded = await loadProposalPreview(summary.id, 0)
+    if (!loaded) return
+  }
   set(publishNoteAtom, summary.note)
   set(confirmAtom, {
     kind: 'publishProposal',
@@ -604,7 +866,7 @@ function requestPublishProposal(summary: ProposalSummary): void {
   })
 }
 
-function requestDiscardProposal(summary: ProposalSummary): void {
+function requestDiscardProposal(summary: ProposalListItem): void {
   set(confirmAtom, {
     kind: 'discardProposal',
     proposalId: summary.id,
@@ -622,6 +884,9 @@ function openHistory(skillId: string): void {
   set(confirmAtom, null)
   set(tabAtom, 'history')
   set(historySkillIdAtom, skillId)
+  set(historyVersionsAtom, null)
+  set(historyDiffPageAtom, null)
+  set(pendingDiffPageAtom, null)
   void loadHistoryDetail(skillId, true)
 }
 
@@ -630,19 +895,55 @@ function selectGraphNode(id: string): void {
   set(graphPairAtom, null)
 }
 
-async function runDiff(skillId: string): Promise<void> {
+async function runDiff(skillId: string, append = false): Promise<void> {
   const from = read(historyDiffBaseAtom)
   const to = read(historyDiffTargetAtom)
   if (!from || !to) {
     set(errorAtom, '请选择基准版本与对比版本。')
     return
   }
-  set(busyAtom, '计算版本差异')
+  const existing = read(historyDiffPageAtom)
+  const canAppend = append && existing && existing.skillId === skillId
+  const offset = canAppend ? existing.response.fileChanges.length : 0
+  set(busyAtom, canAppend ? '加载更多差异' : '计算版本差异')
   set(errorAtom, null)
+  if (canAppend) set(historyDiffPageAtom, { ...existing, loadingMore: true })
   try {
-    const response = await plugin.request('history.diff', { id: skillId, from, to })
-    set(historyDiffAtom, { skillId, response })
+    const response = await plugin.request('history.diff', {
+      id: skillId,
+      from: canAppend ? existing.baseRef : from,
+      to: canAppend ? existing.targetRef : to,
+      fileOffset: offset,
+      fileLimit: 15
+    })
+    if (canAppend) {
+      set(historyDiffPageAtom, {
+        skillId,
+        loadingMore: false,
+        baseRef: existing.baseRef,
+        targetRef: existing.targetRef,
+        response: {
+          ...response,
+          fileChanges: [...existing.response.fileChanges, ...response.fileChanges],
+          fileOffset: existing.response.fileOffset
+        }
+      })
+    } else {
+      set(historyDiffPageAtom, {
+        skillId,
+        response,
+        loadingMore: false,
+        baseRef: from,
+        targetRef: to
+      })
+    }
   } catch (error) {
+    if (canAppend) {
+      const latest = read(historyDiffPageAtom)
+      if (latest && latest.skillId === skillId) {
+        set(historyDiffPageAtom, { ...latest, loadingMore: false })
+      }
+    }
     set(errorAtom, `对比失败：${describeError(error)}`)
   } finally {
     set(busyAtom, null)
@@ -656,9 +957,7 @@ async function runPendingCheck(skillId: string): Promise<void> {
   if (detail.pendingChange) {
     set(
       noticeAtom,
-      detail.pendingFileChanges.length > 0
-        ? `检测到未记录的文件变化（${detail.pendingFileChanges.length} 个文件），请查看下方差异。`
-        : '检测到未记录的修改，请查看下方差异。'
+      `检测到未记录的文件变化（${detail.pendingFileCount} 个文件），请查看下方差异。`
     )
   } else if (detail.pendingResourcesChanged) set(noticeAtom, '仅资源文件与最新快照不一致。')
   else set(noticeAtom, '磁盘当前内容与最新快照一致。')
@@ -682,9 +981,11 @@ function describeConfirm(action: ConfirmAction): string {
       return `将丢弃待发布提案${summary ? `「${summary.preview.title}」` : ''}：只会删除插件存储里的提案记录，不会改动生效目录、技能文件或版本历史。`
     }
     case 'annotate': {
-      const detail = read(historyDetailAtom)
-      const index = detail?.versions.findIndex((version) => version.id === action.versionId) ?? -1
-      const label = index >= 0 ? `v${index + 1}` : action.versionId
+      const versionsPage = read(historyVersionsAtom)
+      const versions = versionsPage?.versions ?? []
+      const index = versions.findIndex((version) => version.id === action.versionId)
+      const label =
+        index >= 0 && versionsPage ? `v${versionsPage.total - index}` : action.versionId
       return `将把 ${label} 的变更说明更新为：${action.note.trim() || '（空）'}。`
     }
     case 'record':
@@ -705,7 +1006,7 @@ async function executeConfirm(): Promise<void> {
     await runRequest('发布提案', async () => {
       const result = await plugin.request('proposal.publish', { id: action.proposalId, note })
       set(editDraftAtom, null)
-      set(historyDiffAtom, null)
+      set(historyDiffPageAtom, null)
       const backup = result.backupVersionId
         ? `；发布前已自动快照当前版本（${result.backupVersionId}）`
         : ''
@@ -781,7 +1082,7 @@ export default function Panel() {
             variant="ghost"
             size="sm"
             disabled={busy !== null || refreshing}
-            onPress={() => void refreshAll()}
+            onPress={() => void refreshAll({ manual: true })}
           />
         </Row>
       </Row>
@@ -809,7 +1110,24 @@ export default function Panel() {
 
       {error ? (
         <Callout tone="danger" title="操作未完成" icon="error">
-          <Text size="sm">{error}</Text>
+          <Stack gap="xs">
+            <Text size="sm">{error}</Text>
+            <Row gap="xs" wrap align="center">
+              <Button
+                size="xs"
+                icon="refresh"
+                variant="outline"
+                tone="accent"
+                disabled={busy !== null || refreshing}
+                onPress={() => void refreshAll({ manual: true })}
+              >
+                重试
+              </Button>
+              <Text muted size="xs">
+                失败后已停止自动刷新，避免触发请求限流；请检查错误后手动重试。
+              </Text>
+            </Row>
+          </Stack>
         </Callout>
       ) : null}
 
@@ -863,6 +1181,7 @@ function renderConfirm(action: ConfirmAction): OrcaNode {
     action.kind === 'publishProposal' || action.kind === 'discardProposal'
       ? state?.proposals.find((item) => item.id === action.proposalId) ?? null
       : null
+  const previewPage = proposal ? read(proposalPreviewsAtom)[proposal.id] ?? null : null
   const publishBlocked =
     action.kind === 'publishProposal' &&
     (proposal === null || !proposal.preview.valid || proposal.preview.blocking)
@@ -874,6 +1193,13 @@ function renderConfirm(action: ConfirmAction): OrcaNode {
         {action.kind === 'publishProposal' && proposal ? (
           <Stack gap="sm">
             {renderProposalPreviewBody(proposal)}
+            {previewPage ? (
+              renderProposalPreviewPage(previewPage, false)
+            ) : (
+              <Text muted size="xs">
+                正在加载文件级预览…
+              </Text>
+            )}
             <Input
               label="发布说明（可选，写入新版本时间线）"
               placeholder="例如：补充发布说明"
@@ -932,7 +1258,7 @@ function renderConfirm(action: ConfirmAction): OrcaNode {
 // Proposals (pending changes) preview and cards
 // ---------------------------------------------------------------------------
 
-function renderIssueList(summary: ProposalSummary): OrcaNode {
+function renderIssueList(summary: ProposalListItem): OrcaNode {
   const preview = summary.preview
   if (preview.issues.length === 0) {
     return (
@@ -960,7 +1286,7 @@ function renderIssueList(summary: ProposalSummary): OrcaNode {
   )
 }
 
-function renderProposalPreviewBody(summary: ProposalSummary): OrcaNode {
+function renderProposalPreviewBody(summary: ProposalListItem): OrcaNode {
   const preview = summary.preview
   return (
     <Stack gap="xs">
@@ -981,30 +1307,90 @@ function renderProposalPreviewBody(summary: ProposalSummary): OrcaNode {
         </Text>
         {renderIssueList(summary)}
       </Stack>
-      {preview.fileChanges.length > 0 ? (
+      {preview.hasFileChanges ? (
+        <Row gap="xs" wrap align="center">
+          <Text size="xs" muted>
+            文件变更：
+          </Text>
+          {preview.fileStats.added > 0 ? (
+            <Badge tone="success">新增 {preview.fileStats.added}</Badge>
+          ) : null}
+          {preview.fileStats.modified > 0 ? (
+            <Badge tone="warning">修改 {preview.fileStats.modified}</Badge>
+          ) : null}
+          {preview.fileStats.removed > 0 ? (
+            <Badge tone="danger">删除 {preview.fileStats.removed}</Badge>
+          ) : null}
+        </Row>
+      ) : null}
+    </Stack>
+  )
+}
+
+function renderProposalPreviewPage(page: ProposalPreviewPage, allowLoadMore: boolean): OrcaNode {
+  const loading = read(proposalPreviewLoadingAtom) === page.id
+  return (
+    <Stack gap="xs">
+      {page.skillDiff && !page.skillDiff.identical ? (
+        <Collapsible
+          title={`SKILL.md 行级差异（+${page.skillDiff.adds} / -${page.skillDiff.dels}${
+            page.skillDiff.truncated ? '，已截断' : ''
+          }）`}
+          defaultOpen
+        >
+          <CodeView
+            code={page.skillDiff.unified}
+            label="SKILL.md（unified diff）"
+            wrap
+            maxHeight="md"
+          />
+        </Collapsible>
+      ) : null}
+      {page.fileTotal > 0 ? (
         <Stack gap="xs">
           <Text weight="semibold" size="xs">
-            文件级差异预览（{preview.fileChanges.length} 个文件）
+            文件级差异预览（已加载 {page.fileChanges.length} / {page.fileTotal} 个文件）
           </Text>
-          {renderFileChangesList(preview.fileChanges)}
+          {page.fileChanges.length > 0 ? renderFileChangesList(page.fileChanges) : null}
+          {allowLoadMore && page.hasMoreFiles ? (
+            <Row gap="xs" wrap align="center">
+              <Button
+                size="xs"
+                icon="download"
+                variant="outline"
+                disabled={loading}
+                onPress={() => void loadProposalPreview(page.id, page.fileChanges.length)}
+              >
+                {loading ? '加载中…' : '加载更多文件'}
+              </Button>
+            </Row>
+          ) : null}
+          {!allowLoadMore && page.hasMoreFiles ? (
+            <Text muted size="xs">
+              还有 {page.fileTotal - page.fileChanges.length} 个文件未显示，可在「待发布」页加载更多。
+            </Text>
+          ) : null}
         </Stack>
       ) : null}
-      {preview.contentPreview !== undefined && preview.fileChanges.length === 0 ? (
+      {page.contentPreview !== undefined ? (
         <Stack gap="xs">
           <Text weight="semibold" size="xs">
-            SKILL.md 内容预览
+            SKILL.md 内容预览{page.contentPreviewTruncated ? '（已截断）' : ''}
           </Text>
-          <CodeView code={preview.contentPreview} label="SKILL.md" wrap maxHeight="md" />
+          <CodeView code={page.contentPreview} label="SKILL.md" wrap maxHeight="md" />
         </Stack>
       ) : null}
     </Stack>
   )
 }
 
-function renderProposalCard(summary: ProposalSummary): OrcaNode {
+function renderProposalCard(summary: ProposalListItem): OrcaNode {
   const meta = KIND_META[summary.kind]
   const preview = summary.preview
   const canPublish = preview.valid && !preview.blocking
+  const page = read(proposalPreviewsAtom)[summary.id] ?? null
+  const open = read(proposalPreviewOpenAtom)[summary.id] === true
+  const loadingPreview = read(proposalPreviewLoadingAtom) === summary.id
   return (
     <Box key={`proposal-${summary.id}`} border radius="sm" padding="sm">
       <Stack gap="xs">
@@ -1023,17 +1409,16 @@ function renderProposalCard(summary: ProposalSummary): OrcaNode {
           <RelativeTime at={summary.createdAt} format="long" muted />
         </Row>
         {renderProposalPreviewBody(summary)}
-        {summary.note.trim() !== '' ? (
-          <Text size="xs">变更说明：{summary.note}</Text>
-        ) : null}
+        {summary.note.trim() !== '' ? <Text size="xs">变更说明：{summary.note}</Text> : null}
+        {open && page ? renderProposalPreviewPage(page, true) : null}
         <Row gap="xs" wrap align="center">
           <Button
             size="sm"
             icon="upload"
             tone="accent"
             variant="outline"
-            disabled={!canPublish}
-            onPress={() => requestPublishProposal(summary)}
+            disabled={!canPublish || loadingPreview}
+            onPress={() => void requestPublishProposal(summary)}
           >
             发布提案
           </Button>
@@ -1045,6 +1430,30 @@ function renderProposalCard(summary: ProposalSummary): OrcaNode {
             onPress={() => requestDiscardProposal(summary)}
           >
             丢弃提案
+          </Button>
+          <Button
+            size="xs"
+            icon="branch"
+            variant="ghost"
+            disabled={loadingPreview}
+            onPress={() => {
+              if (page) {
+                update(proposalPreviewOpenAtom, (previous) => ({
+                  ...previous,
+                  [summary.id]: !open
+                }))
+              } else {
+                void loadProposalPreview(summary.id, 0)
+              }
+            }}
+          >
+            {loadingPreview
+              ? '加载预览中…'
+              : page
+                ? open
+                  ? '收起文件级预览'
+                  : '展开文件级预览'
+                : '加载文件级预览'}
           </Button>
           {!canPublish ? (
             <Text size="xs" tone="danger">
@@ -1080,9 +1489,7 @@ function renderProposalsTab(state: RefreshResult): OrcaNode {
       )}
     </Stack>
   )
-}
-
-// ---------------------------------------------------------------------------
+}// ---------------------------------------------------------------------------
 // 技能 tab
 // ---------------------------------------------------------------------------
 
@@ -1402,13 +1809,14 @@ function renderSkillDetail(state: RefreshResult, detail: SkillDetail | null): Or
   const loading = read(detailLoadingAtom)
   const draft = read(editDraftAtom)
   const contentMode = read(contentModeAtom)
+  const contentState = read(skillContentAtom)
+  const contentLoading = read(skillContentLoadingAtom)
+  const resourcesState = read(skillResourcesAtom)
   const skill = state.skills.find((item) => item.id === selectedId)
   if (!skill) return null
   const editing = Boolean(draft && draft.skillId === skill.id)
   const joinedDetail = detail && detail.summary.id === skill.id ? detail : null
-  const versions = joinedDetail?.versions ?? []
-  const activeIndex = versions.findIndex((version) => version.id === skill.activeVersionId)
-  const activeLabel = activeIndex >= 0 ? `v${activeIndex + 1}` : '未记录'
+  const activeLabel = skill.activeVersionNumber ? `v${skill.activeVersionNumber}` : '未记录'
   const relatedProposals = state.proposals.filter(
     (proposal) => proposalTargetId(proposal) === skill.id
   )
@@ -1451,8 +1859,7 @@ function renderSkillDetail(state: RefreshResult, detail: SkillDetail | null): Or
             </Row>
             {!skill.enabled ? (
               <Text size="xs" muted>
-                该技能已停用（{disabledLocationLabel(skill.disabledLocation)}：{skill.dirPath}），
-                不在生效目录中，新会话不会加载；可点击「启用（生成提案）」并发布后移回生效目录。
+                该技能已停用（{disabledLocationLabel(skill.disabledLocation)}：{skill.dirPath}），不在生效目录中，新会话不会加载；可点击「启用（生成提案）」并发布后移回生效目录。
               </Text>
             ) : null}
             <Row gap="xs" wrap align="center">
@@ -1522,7 +1929,7 @@ function renderSkillDetail(state: RefreshResult, detail: SkillDetail | null): Or
             size="sm"
             icon="edit"
             variant={editing ? 'solid' : 'outline'}
-            onPress={() => startEdit(skill)}
+            onPress={() => void startEdit(skill)}
           >
             {editing ? '编辑中' : pendingEdit ? '继续编辑草稿' : '编辑草稿'}
           </Button>
@@ -1578,7 +1985,14 @@ function renderSkillDetail(state: RefreshResult, detail: SkillDetail | null): Or
                 {relatedProposals.map((proposal) => renderProposalCard(proposal))}
               </Stack>
             ) : null}
-            {renderSkillContent(skill, joinedDetail, contentMode)}
+            {renderSkillContent(
+              skill,
+              joinedDetail,
+              contentState,
+              contentLoading,
+              resourcesState,
+              contentMode
+            )}
           </Stack>
         )}
       </Stack>
@@ -1668,15 +2082,16 @@ function renderEditor(skill: SkillSummary, detail: SkillDetail | null, draft: Ed
 function renderSkillContent(
   skill: SkillSummary,
   detail: SkillDetail | null,
+  content: { skillId: string; content: string; truncated: boolean } | null,
+  contentLoading: boolean,
+  resources: { skillId: string; files: SkillResource[]; total: number; hasMore: boolean } | null,
   contentMode: string
 ): OrcaNode {
-  if (!detail || detail.summary.id !== skill.id) {
-    return (
-      <Text muted size="xs">
-        正在加载 SKILL.md 内容…
-      </Text>
-    )
-  }
+  const loadedContent = content && content.skillId === skill.id ? content : null
+  const resourceState = resources && resources.skillId === skill.id ? resources : null
+  const resourceList = resourceState?.files ?? detail?.resources ?? []
+  const resourceTotal = resourceState?.total ?? detail?.resourceTotal ?? resourceList.length
+  const hasMoreResources = resourceState?.hasMore ?? detail?.hasMoreResources ?? false
   return (
     <Stack gap="xs">
       <Row justify="between" align="center" gap="xs">
@@ -1701,54 +2116,77 @@ function renderSkillContent(
         </Row>
       </Row>
 
-      {contentMode === 'rendered' ? (
-        <Markdown content={detail.content} />
+      {loadedContent ? (
+        <>
+          {contentMode === 'rendered' ? (
+            <Markdown content={loadedContent.content} />
+          ) : (
+            <CodeView
+              code={loadedContent.content}
+              language="markdown"
+              label="SKILL.md（当前）"
+              lineNumbers
+              wrap
+              maxHeight="md"
+            />
+          )}
+          {loadedContent.truncated ? (
+            <Callout tone="warning" icon="warning">
+              <Text size="xs">
+                SKILL.md 内容超过 300000 字符上限，仅加载了前一部分；可到文件目录直接查看完整内容。
+              </Text>
+            </Callout>
+          ) : null}
+        </>
       ) : (
-        <CodeView
-          code={detail.content}
-          language="markdown"
-          label="SKILL.md（当前）"
-          lineNumbers
-          wrap
-          maxHeight="md"
-        />
+        <Row gap="xs" align="center">
+          <Spinner label="读取 SKILL.md 内容" />
+          <Text muted size="xs">
+            {contentLoading ? '正在按需加载 SKILL.md 内容…' : '正在加载 SKILL.md 内容…'}
+          </Text>
+        </Row>
       )}
 
-      {detail.pendingChange || detail.pendingResourcesChanged ? (
+      {detail && (detail.pendingChange || detail.pendingResourcesChanged) ? (
         <Callout tone="warning" icon="warning" title="技能目录与最新版本快照不一致">
-          <Stack gap="xs">
-            <Text size="xs">
-              {detail.pendingDiff
-                ? '技能目录的 SKILL.md 与最新快照不同（可能是外部改动）。可到「版本与变更」查看逐文件差异并记录为新版本。'
-                : 'SKILL.md 未变，但资源文件与最新快照不同（可能是外部改动）。可到「版本与变更」查看并记录为新版本。'}
-            </Text>
-            {detail.pendingFileChanges.length > 0
-              ? renderFileChangesList(detail.pendingFileChanges)
-              : null}
-          </Stack>
+          <Text size="xs">
+            {detail.pendingResourcesChanged
+              ? `SKILL.md 未变，但资源文件与最新快照不同（${detail.pendingFileCount} 个文件变化）。可到「版本与变更」查看差异并记录为新版本。`
+              : `技能目录与最新快照有 ${detail.pendingFileCount} 个文件不同（可能是外部改动）。可到「版本与变更」查看逐文件差异并记录为新版本。`}
+          </Text>
         </Callout>
       ) : null}
 
-      {detail.resources.length > 0 ? (
+      {resourceTotal > 0 ? (
         <Collapsible
-          title={`资源文件（${detail.resources.length}）`}
+          title={`资源文件（已加载 ${resourceList.length} / ${resourceTotal}）`}
           description="技能目录内的脚本、参考资料等（不含 SKILL.md，随整目录快照保存）"
         >
           <Stack gap="xs">
-            {detail.resources.map((resource) => (
+            {resourceList.map((resource) => (
               <Text key={`res-${resource.path}`} size="xs" muted>
                 {resource.path} · {resource.size} 字节 · {resource.hash.slice(0, 10)}
                 {resource.encoding === 'base64' ? ' · 二进制' : ''}
               </Text>
             ))}
+            {hasMoreResources ? (
+              <Row gap="xs" wrap>
+                <Button
+                  size="xs"
+                  icon="download"
+                  variant="outline"
+                  onPress={() => void loadMoreResources(skill.id)}
+                >
+                  加载更多资源（还剩 {resourceTotal - resourceList.length} 个）
+                </Button>
+              </Row>
+            ) : null}
           </Stack>
         </Collapsible>
       ) : null}
     </Stack>
   )
-}
-
-function renderTrash(state: RefreshResult): OrcaNode {
+}function renderTrash(state: RefreshResult): OrcaNode {
   if (state.trash.length === 0) return null
   return (
     <Collapsible
@@ -1815,7 +2253,9 @@ function renderHistoryTab(state: RefreshResult): OrcaNode {
           set(historySkillIdAtom, value)
           if (value === '') {
             set(historyDetailAtom, null)
-            set(historyDiffAtom, null)
+            set(historyVersionsAtom, null)
+            set(historyDiffPageAtom, null)
+            set(pendingDiffPageAtom, null)
             return
           }
           void loadHistoryDetail(value, true)
@@ -1848,16 +2288,24 @@ function renderHistoryTab(state: RefreshResult): OrcaNode {
 
 function renderHistoryDetail(state: RefreshResult, detail: SkillDetail): OrcaNode {
   const historyId = detail.summary.id
-  const versions = detail.versions
-  const latest = versions[versions.length - 1]
-  const latestLabel = `v${versions.length}`
+  const versionsPage = read(historyVersionsAtom)
+  const versions =
+    versionsPage && versionsPage.skillId === historyId ? versionsPage.versions : []
+  const versionTotal =
+    versionsPage && versionsPage.skillId === historyId
+      ? versionsPage.total
+      : detail.summary.versionCount
   const activeVersionId = detail.summary.activeVersionId ?? null
-  const activeIndex = versions.findIndex((version) => version.id === activeVersionId)
-  const activeLabel = activeIndex >= 0 ? `v${activeIndex + 1}` : '未记录'
+  const activeVersionNumber = detail.summary.activeVersionNumber
+  const activeLabel = activeVersionNumber ? `v${activeVersionNumber}` : '未记录'
   const relatedProposals = state.proposals.filter(
     (proposal) => proposalTargetId(proposal) === historyId
   )
-  const diffState = read(historyDiffAtom)
+  const diffPageState = read(historyDiffPageAtom)
+  const diffPage = diffPageState && diffPageState.skillId === historyId ? diffPageState : null
+  const pendingPageRaw = read(pendingDiffPageAtom)
+  const pendingPage = pendingPageRaw && pendingPageRaw.id === historyId ? pendingPageRaw : null
+  const loadingVersions = read(historyLoadingAtom) && versions.length === 0
   const baseId = read(historyDiffBaseAtom)
   const targetId = read(historyDiffTargetAtom)
   const noteVersionId = read(historyNoteVersionAtom)
@@ -1865,35 +2313,31 @@ function renderHistoryDetail(state: RefreshResult, detail: SkillDetail): OrcaNod
 
   const versionOptions: { value: string; label: string }[] = versions.map((version, index) => ({
     value: version.id,
-    label: `v${index + 1} · ${versionOriginText(version.origin)}${
+    label: `v${versionTotal - index} · ${versionOriginText(version.origin)}${
       version.note ? ` · ${truncate(version.note, 18)}` : ''
     }`
   }))
   versionOptions.push({ value: 'current', label: '当前目录内容' })
-
-  const pending = detail.pendingDiff
 
   return (
     <Stack gap="md">
       <Row gap="xs" wrap align="center">
         <Badge tone="accent">{detail.summary.name}</Badge>
         <Badge tone="neutral">{sourceLabel(detail.summary)}</Badge>
-        <Badge tone="neutral">{versions.length} 个版本</Badge>
+        <Badge tone="neutral">{versionTotal} 个版本</Badge>
         <Badge tone={detail.summary.enabled ? 'success' : 'warning'}>
           {detail.summary.enabled ? `当前生效版本：${activeLabel}` : `已停用 · 当前版本：${activeLabel}`}
         </Badge>
         {relatedProposals.length > 0 ? (
           <Badge tone="warning">{relatedProposals.length} 个待发布提案</Badge>
         ) : null}
-        {latest ? <Badge tone="neutral">最新哈希 {latest.hash.slice(0, 10)}</Badge> : null}
       </Row>
 
       {relatedProposals.length > 0 ? (
         <Callout tone="accent" icon="info" title="该技能有待发布提案">
           <Stack gap="xs">
             <Text size="xs">
-              {relatedProposals.map((proposal) => proposal.preview.title).join('；')}。提案尚未写入生效目录，
-              运行中的旧会话不受影响；请在「待发布」检查差异与风险后发布或丢弃。
+              {relatedProposals.map((proposal) => proposal.preview.title).join('；')}。提案尚未写入生效目录，运行中的旧会话不受影响；请在「待发布」检查差异与风险后发布或丢弃。
             </Text>
             <Row gap="xs" wrap>
               <Button size="xs" icon="upload" variant="outline" onPress={() => set(tabAtom, 'proposals')}>
@@ -1910,9 +2354,7 @@ function renderHistoryDetail(state: RefreshResult, detail: SkillDetail): OrcaNod
             与最新快照检测
           </Text>
           <Text muted size="xs">
-            对比当前技能目录（SKILL.md 与全部资源文件）与最新版本快照（{latestLabel}，SKILL.md 哈希{' '}
-            {latest?.hash.slice(0, 10) ?? '-'}，目录树哈希 {latest?.treeHash.slice(0, 10) ?? '-'}
-            ）；外部目录改动也会在此显示文件级差异，并可记录为新版本。
+            对比当前技能目录（SKILL.md 与全部资源文件）与最新版本快照（v{versionTotal}）；外部目录改动会显示文件级差异与 SKILL.md 行级差异，并可记录为新版本。
           </Text>
           <Row gap="xs" wrap>
             <Button
@@ -1927,24 +2369,52 @@ function renderHistoryDetail(state: RefreshResult, detail: SkillDetail): OrcaNod
           {detail.pendingChange || detail.pendingResourcesChanged ? (
             <Callout tone="warning" icon="warning" title="检测到未记录的修改">
               <Stack gap="xs">
-                <Text size="xs">
-                  {detail.pendingDiff
-                    ? `当前 SKILL.md 与最新快照不同${pending ? `（+${pending.adds} / -${pending.dels} 行）` : ''}，共 ${detail.pendingFileChanges.length} 个文件有差异。`
-                    : `SKILL.md 未变，但资源文件与最新快照不同（${detail.pendingFileChanges.length} 个文件变化）。`}
-                </Text>
-                {detail.pendingFileChanges.length > 0
-                  ? renderFileChangesList(detail.pendingFileChanges)
-                  : null}
-                {pending && !pending.identical ? (
-                  <Collapsible title="SKILL.md 行级差异" defaultOpen>
-                    <CodeView
-                      code={pending.unified}
-                      label="当前磁盘内容 vs 最新快照（unified diff）"
-                      wrap
-                      maxHeight="md"
-                    />
-                  </Collapsible>
-                ) : null}
+                {pendingPage && pendingPage.pendingChange ? (
+                  <>
+                    <Text size="xs">
+                      {pendingPage.diff
+                        ? `当前 SKILL.md 与最新快照不同（+${pendingPage.diff.adds} / -${pendingPage.diff.dels} 行），共 ${detail.pendingFileCount} 个文件有差异（已加载 ${pendingPage.fileChanges.length} / ${pendingPage.fileTotal} 个文件）。`
+                        : `SKILL.md 未变，但资源文件与最新快照不同（共 ${detail.pendingFileCount} 个文件变化，已加载 ${pendingPage.fileChanges.length} / ${pendingPage.fileTotal} 个文件）。`}
+                    </Text>
+                    {pendingPage.fileChanges.length > 0
+                      ? renderFileChangesList(pendingPage.fileChanges)
+                      : null}
+                    {pendingPage.hasMoreFiles ? (
+                      <Row gap="xs" wrap>
+                        <Button
+                          size="xs"
+                          icon="download"
+                          variant="outline"
+                          onPress={() => void loadMorePendingDiff(historyId)}
+                        >
+                          加载更多差异文件（还剩 {pendingPage.fileTotal - pendingPage.fileChanges.length} 个）
+                        </Button>
+                      </Row>
+                    ) : null}
+                    {pendingPage.diff && !pendingPage.diff.identical ? (
+                      <Collapsible
+                        title={`SKILL.md 行级差异（+${pendingPage.diff.adds} / -${pendingPage.diff.dels}${
+                          pendingPage.diff.truncated ? '，已截断' : ''
+                        }）`}
+                        defaultOpen
+                      >
+                        <CodeView
+                          code={pendingPage.diff.unified}
+                          label="当前磁盘内容 vs 最新快照（unified diff）"
+                          wrap
+                          maxHeight="md"
+                        />
+                      </Collapsible>
+                    ) : null}
+                  </>
+                ) : (
+                  <Row gap="xs" align="center">
+                    <Spinner label="加载未记录差异" />
+                    <Text muted size="xs">
+                      正在按需加载未记录的文件差异…
+                    </Text>
+                  </Row>
+                )}
                 <Input
                   label="记录说明（可选）"
                   placeholder="例如：记录外部 agent 的修改"
@@ -2006,11 +2476,28 @@ function renderHistoryDetail(state: RefreshResult, detail: SkillDetail): OrcaNod
               显示差异
             </Button>
             <Text muted size="xs">
-              可选任一历史版本或当前目录内容。
+              可选任一历史版本或当前目录内容；版本列表已加载 {versions.length} / {versionTotal} 个。
             </Text>
           </Row>
-          {diffState && diffState.skillId === historyId ? (
-            renderDiffResult(diffState.response)
+          {diffPage ? (
+            <Stack gap="xs">
+              {renderDiffResult(diffPage.response)}
+              {diffPage.response.hasMoreFiles ? (
+                <Row gap="xs" wrap>
+                  <Button
+                    size="xs"
+                    icon="download"
+                    variant="outline"
+                    disabled={diffPage.loadingMore}
+                    onPress={() => void runDiff(historyId, true)}
+                  >
+                    {diffPage.loadingMore
+                      ? '加载中…'
+                      : `加载更多差异文件（已加载 ${diffPage.response.fileChanges.length} / ${diffPage.response.fileTotal} 个）`}
+                  </Button>
+                </Row>
+              ) : null}
+            </Stack>
           ) : (
             <Text muted size="xs">
               选择两个版本后点击「显示差异」查看文件级增删改与行级差异。
@@ -2021,12 +2508,19 @@ function renderHistoryDetail(state: RefreshResult, detail: SkillDetail): OrcaNod
 
       <Stack gap="xs">
         <Text weight="semibold" size="sm">
-          版本时间线（最新在前，共 {versions.length} 个）
+          版本时间线（最新在前，已加载 {versions.length} / {versionTotal} 个）
         </Text>
-        {[...versions].reverse().map((version, reversedIndex) => {
-          const index = versions.length - 1 - reversedIndex
-          const label = `v${index + 1}`
-          const isLatest = index === versions.length - 1
+        {loadingVersions ? (
+          <Row gap="xs" align="center">
+            <Spinner label="读取版本列表" />
+            <Text muted size="xs">
+              正在加载版本列表…
+            </Text>
+          </Row>
+        ) : null}
+        {versions.map((version, index) => {
+          const label = `v${versionTotal - index}`
+          const isLatest = index === 0
           const editingNote = noteVersionId === version.id
           const matchesCurrent = version.treeHash === detail.summary.treeHash
           return (
@@ -2124,15 +2618,29 @@ function renderHistoryDetail(state: RefreshResult, detail: SkillDetail): OrcaNod
             </Box>
           )
         })}
+        {versionsPage && versionsPage.hasMore ? (
+          <Row gap="xs" wrap>
+            <Button
+              size="xs"
+              icon="download"
+              variant="outline"
+              disabled={versionsPage.loadingMore}
+              onPress={() => void loadMoreVersions(historyId)}
+            >
+              {versionsPage.loadingMore
+                ? '加载中…'
+                : `加载更多版本（还剩 ${versionTotal - versions.length} 个）`}
+            </Button>
+          </Row>
+        ) : null}
       </Stack>
     </Stack>
   )
 }
 
 function renderDiffResult(response: DiffResponse): OrcaNode {
-  const fileChanges = response.fileChanges ?? []
-  const stats = fileChangeStats(fileChanges)
-  const overallIdentical = fileChanges.length === 0 && response.diff.identical
+  const stats = response.fileStats
+  const overallIdentical = response.fileTotal === 0 && response.diff.identical
   return (
     <Stack gap="xs">
       <Row gap="xs" wrap align="center">
@@ -2146,8 +2654,12 @@ function renderDiffResult(response: DiffResponse): OrcaNode {
             {stats.added > 0 ? <Badge tone="success">新增文件 {stats.added}</Badge> : null}
             {stats.modified > 0 ? <Badge tone="warning">修改文件 {stats.modified}</Badge> : null}
             {stats.removed > 0 ? <Badge tone="danger">删除文件 {stats.removed}</Badge> : null}
-            {stats.adds > 0 ? <Badge tone="success">+{stats.adds}</Badge> : null}
-            {stats.dels > 0 ? <Badge tone="danger">-{stats.dels}</Badge> : null}
+            {!response.diff.identical ? (
+              <>
+                <Badge tone="success">SKILL.md +{response.diff.adds}</Badge>
+                <Badge tone="danger">SKILL.md -{response.diff.dels}</Badge>
+              </>
+            ) : null}
           </>
         )}
       </Row>
@@ -2155,26 +2667,41 @@ function renderDiffResult(response: DiffResponse): OrcaNode {
         <Text muted size="xs">
           两个对象的技能目录内容完全相同（SKILL.md 与全部资源文件）。
         </Text>
-      ) : fileChanges.length > 0 ? (
-        renderFileChangesList(fileChanges)
       ) : (
-        <CodeView
-          code={response.diff.unified}
-          label="SKILL.md 差异（unified diff）"
-          wrap
-          maxHeight="md"
-        />
+        <>
+          {!response.diff.identical ? (
+            <Collapsible
+              title={`SKILL.md 行级差异（+${response.diff.adds} / -${response.diff.dels}${
+                response.diff.truncated ? '，已截断' : ''
+              }）`}
+              defaultOpen
+            >
+              <CodeView
+                code={response.diff.unified}
+                label="SKILL.md（unified diff）"
+                wrap
+                maxHeight="md"
+              />
+            </Collapsible>
+          ) : null}
+          {response.fileTotal > 0 ? (
+            <Stack gap="xs">
+              <Text weight="semibold" size="xs">
+                文件级差异（已加载 {response.fileChanges.length} / {response.fileTotal} 个文件）
+              </Text>
+              {response.fileChanges.length > 0 ? renderFileChangesList(response.fileChanges) : null}
+            </Stack>
+          ) : null}
+        </>
       )}
       {response.diff.truncated ? (
         <Text tone="warning" size="xs">
-          差异过长，仅展示前 4000 行。
+          SKILL.md 差异过长，仅展示前一部分。
         </Text>
       ) : null}
     </Stack>
   )
-}
-
-// ---------------------------------------------------------------------------
+}// ---------------------------------------------------------------------------
 // 共享 tab
 // ---------------------------------------------------------------------------
 

@@ -5,19 +5,24 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import type {
   CreateProposalInput,
-  FileChange,
+  DiffResult,
   Proposal,
   ProposalKind,
-  ProposalPreview,
-  ProposalSummary,
+  ProposalListItem,
+  ProposalPreviewPage,
+  ProposalPreviewSummary,
   RiskIssue,
   RootConfig
 } from '../types'
-import { blobToText } from './blobCodec'
-import { diffLines } from './diff'
+import { storeBlobsForFiles } from './blobs'
 import { SkillPanelError } from './errors'
 import {
-  activeRootForSkill,
+  buildFileChangePage,
+  buildSkillDiff,
+  readSkillText,
+  type FileChangePageResult
+} from './diffPage'
+import {
   createSkillWithVersion,
   deleteSkill,
   disableSkill,
@@ -28,10 +33,18 @@ import {
   restoreTrash,
   rollbackSkill,
   shareSkill,
-  snapshotOf,
   validateDirName
 } from './fsops'
-import { loadStoredVersions, loadVersionSnapshot } from './history'
+import { loadStoredVersions } from './history'
+import {
+  clampInt,
+  DIFF_PAGE_DEFAULT,
+  DIFF_PAGE_MAX,
+  MAX_DETAIL_LINES,
+  MAX_SUMMARY_STRING,
+  PREVIEW_CONTENT_CAP,
+  truncateString
+} from './limits'
 import { analyzeSkillContent, blockingIssues } from './risk'
 import {
   disabledRootFor,
@@ -43,7 +56,7 @@ import {
 import { normalizeSkillName } from './sharing'
 import type { StoreLike } from './store'
 import { byteLength, normalizeNewlines, serializeSkillFile, sha256Text } from './text'
-import { buildTreeDiff } from './treeDiff'
+import { diffTreeFiles } from './tree'
 
 export const PROPOSALS_STORAGE_KEY = 'sp.proposals'
 
@@ -120,21 +133,6 @@ function createContentFor(proposal: {
 
 function findSkill(scan: ScanResult, id: string): ScannedSkill | undefined {
   return scan.skills.find((skill) => skill.id === id)
-}
-
-function emptyPreview(title: string, description: string, staleReason: string): ProposalPreview {
-  return {
-    title,
-    description,
-    details: [],
-    issues: [],
-    blocking: false,
-    fileChanges: [],
-    diff: null,
-    stale: true,
-    staleReason,
-    valid: false
-  }
 }
 
 function proposalDedupeKey(proposal: Proposal): string {
@@ -305,35 +303,140 @@ export async function discardProposal(store: StoreLike, id: string): Promise<voi
 }
 
 // ---------------------------------------------------------------------------
-// Previews
+// Previews (cheap summary for refresh; full previews are paged on demand)
 // ---------------------------------------------------------------------------
 
-async function previewProposal(
+type PreviewContext = {
+  summary: ProposalPreviewSummary
+  contentPreview?: string
+  contentPreviewTruncated?: boolean
+  filePage?: (offset: number, limit: number) => Promise<FileChangePageResult>
+  skillDiff?: () => Promise<DiffResult | null>
+}
+
+function emptyPage(offset: number, limit: number): FileChangePageResult {
+  return {
+    fileChanges: [],
+    fileStats: { added: 0, modified: 0, removed: 0 },
+    fileTotal: 0,
+    fileOffset: offset,
+    fileLimit: limit,
+    hasMoreFiles: false
+  }
+}
+
+function summarize(summary: ProposalPreviewSummary): ProposalPreviewSummary {
+  return {
+    ...summary,
+    title: truncateString(summary.title, 200),
+    description: truncateString(summary.description, MAX_SUMMARY_STRING),
+    details: summary.details
+      .slice(0, MAX_DETAIL_LINES)
+      .map((line) => truncateString(line, MAX_SUMMARY_STRING)),
+    staleReason: summary.staleReason
+      ? truncateString(summary.staleReason, MAX_SUMMARY_STRING)
+      : undefined
+  }
+}
+
+function emptyContext(title: string, description: string, staleReason: string): PreviewContext {
+  return {
+    summary: summarize({
+      title,
+      description,
+      details: [],
+      issues: [],
+      blocking: false,
+      stale: true,
+      staleReason,
+      valid: false,
+      fileStats: { added: 0, modified: 0, removed: 0 },
+      hasFileChanges: false,
+      hasContentPreview: false
+    })
+  }
+}
+
+function singleSkillAddedPage(
+  file: { hash: string; size: number },
+  offset: number,
+  limit: number
+): FileChangePageResult {
+  if (offset > 0) {
+    return {
+      fileChanges: [],
+      fileStats: { added: 1, modified: 0, removed: 0 },
+      fileTotal: 1,
+      fileOffset: 1,
+      fileLimit: limit,
+      hasMoreFiles: false
+    }
+  }
+  return {
+    fileChanges: [{ path: 'SKILL.md', type: 'added', newHash: file.hash, newSize: file.size }],
+    fileStats: { added: 1, modified: 0, removed: 0 },
+    fileTotal: 1,
+    fileOffset: 0,
+    fileLimit: limit,
+    hasMoreFiles: false
+  }
+}
+
+async function buildPreviewContext(
   config: RootConfig,
   store: StoreLike,
   scan: ScanResult,
   proposal: Proposal
-): Promise<ProposalPreview> {
-  switch (proposal.kind) {
-    case 'edit': {
-      const skill = findSkill(scan, proposal.skillId)
-      if (!skill) {
-        return emptyPreview(
-          `编辑技能草稿（${proposal.skillId}）`,
-          '目标技能当前不存在。',
-          '找不到目标技能（可能已被删除或移动），请丢弃此提案。'
-        )
-      }
-      const content = normalizeNewlines(proposal.content)
-      const issues = analyzeSkillContent(content, { dirName: skill.dirName })
-      const blocking = blockingIssues(issues).length > 0
-      const hash = sha256Text(content)
-      const diff = diffLines(skill.content, content)
-      const baseOk = proposal.baseTreeHash === skill.treeHash && proposal.baseHash === skill.hash
-      const same = hash === skill.hash
-      const fileChanges: FileChange[] = same
-        ? []
-        : [
+): Promise<PreviewContext> {
+  if (proposal.kind === 'edit') {
+    const skill = findSkill(scan, proposal.skillId)
+    if (!skill) {
+      return emptyContext(
+        `编辑技能草稿（${proposal.skillId}）`,
+        '目标技能当前不存在。',
+        '找不到目标技能（可能已被删除或移动），请丢弃此提案。'
+      )
+    }
+    const content = normalizeNewlines(proposal.content)
+    const issues = analyzeSkillContent(content, { dirName: skill.dirName })
+    const blocking = blockingIssues(issues).length > 0
+    const hash = sha256Text(content)
+    const baseOk = proposal.baseTreeHash === skill.treeHash && proposal.baseHash === skill.hash
+    const same = hash === skill.hash
+    const stale = !baseOk || same
+    const staleReason = !baseOk
+      ? '生效目录在草稿生成后已变化（SKILL.md 或资源文件被修改），请丢弃后重新编辑生成提案。'
+      : same
+        ? '草稿内容与当前生效内容相同，无需发布。'
+        : undefined
+    return {
+      summary: summarize({
+        title: `编辑技能：${skill.name}（SKILL.md）`,
+        description:
+          '修改 SKILL.md；发布前自动快照当前整目录，发布只对新会话生效，运行中的旧会话不受影响。',
+        details: [`目标文件：${skill.filePath}`, `基准目录树：${proposal.baseTreeHash.slice(0, 10)}`],
+        issues,
+        blocking,
+        stale,
+        staleReason,
+        valid: !stale && !blocking,
+        fileStats: same ? { added: 0, modified: 0, removed: 0 } : { added: 0, modified: 1, removed: 0 },
+        hasFileChanges: !same,
+        hasContentPreview: false
+      }),
+      filePage: async (offset, limit) => {
+        if (same || offset > 0) {
+          return {
+            fileChanges: [],
+            fileStats: { added: 0, modified: same ? 0 : 1, removed: 0 },
+            fileTotal: same ? 0 : 1,
+            fileOffset: same ? 0 : 1,
+            fileLimit: limit,
+            hasMoreFiles: false
+          }
+        }
+        return {
+          fileChanges: [
             {
               path: 'SKILL.md',
               type: 'modified',
@@ -341,143 +444,152 @@ async function previewProposal(
               newHash: hash,
               oldSize: skill.size,
               newSize: byteLength(content),
-              diff
+              diffOmitted: true
             }
-          ]
-      const stale = !baseOk || same
-      const staleReason = !baseOk
-        ? '生效目录在草稿生成后已变化（SKILL.md 或资源文件被修改），请丢弃后重新编辑生成提案。'
-        : same
-          ? '草稿内容与当前生效内容相同，无需发布。'
-          : undefined
-      return {
-        title: `编辑技能：${skill.name}（SKILL.md）`,
-        description:
-          '修改 SKILL.md；发布前自动快照当前整目录，发布只对新会话生效，运行中的旧会话不受影响。',
-        details: [`目标文件：${skill.filePath}`, `基准目录树：${proposal.baseTreeHash.slice(0, 10)}`],
-        issues,
-        blocking,
-        fileChanges,
-        diff: same ? null : diff,
-        stale,
-        staleReason,
-        valid: !stale && !blocking
-      }
+          ],
+          fileStats: { added: 0, modified: 1, removed: 0 },
+          fileTotal: 1,
+          fileOffset: 0,
+          fileLimit: limit,
+          hasMoreFiles: false
+        }
+      },
+      skillDiff: async () => (same ? null : buildSkillDiff(skill.content, content))
     }
-    case 'create': {
-      const content = createContentFor(proposal)
-      const issues = analyzeSkillContent(content, { dirName: proposal.dirName })
-      const blocking = blockingIssues(issues).length > 0
-      const hash = sha256Text(content)
-      let root: string | null = null
-      let staleReason: string | undefined
-      if (proposal.scope === 'global') root = config.globalSkillsDir
-      else {
-        const bot = scan.bots.find((item) => item.id === proposal.botId)
-        if (bot) root = bot.skillsDir
-        else staleReason = `找不到目标 bot：${proposal.botId ?? ''}`
-      }
-      const targetPath = root ? path.join(root, proposal.dirName) : ''
-      if (!staleReason && targetPath && lstatSafe(targetPath)) {
-        staleReason = `目标位置已存在同名目录：${targetPath}`
-      }
-      const botName = scan.bots.find((item) => item.id === proposal.botId)?.name ?? proposal.botId ?? ''
-      const where = proposal.scope === 'global' ? '全局技能目录' : `bot「${botName}」`
-      return {
+  }
+
+  if (proposal.kind === 'create') {
+    const content = createContentFor(proposal)
+    const issues = analyzeSkillContent(content, { dirName: proposal.dirName })
+    const blocking = blockingIssues(issues).length > 0
+    const hash = sha256Text(content)
+    let root: string | null = null
+    let staleReason: string | undefined
+    if (proposal.scope === 'global') root = config.globalSkillsDir
+    else {
+      const bot = scan.bots.find((item) => item.id === proposal.botId)
+      if (bot) root = bot.skillsDir
+      else staleReason = `找不到目标 bot：${proposal.botId ?? ''}`
+    }
+    const targetPath = root ? path.join(root, proposal.dirName) : ''
+    if (!staleReason && targetPath && lstatSafe(targetPath)) {
+      staleReason = `目标位置已存在同名目录：${targetPath}`
+    }
+    const botName = scan.bots.find((item) => item.id === proposal.botId)?.name ?? proposal.botId ?? ''
+    const where = proposal.scope === 'global' ? '全局技能目录' : `bot「${botName}」`
+    const truncated = content.length > PREVIEW_CONTENT_CAP
+    const size = byteLength(content)
+    return {
+      summary: summarize({
         title: `新建技能：${proposal.name?.trim() || proposal.dirName}（${where}）`,
         description: '创建新的技能目录与 SKILL.md 并记录初始版本；新建即生效，仅对新会话生效。',
-        details: [
-          `目标目录：${targetPath || '（无效）'}`,
-          `SKILL.md：${byteLength(content)} 字节`
-        ],
+        details: [`目标目录：${targetPath || '（无效）'}`, `SKILL.md：${size} 字节`],
         issues,
         blocking,
-        fileChanges: [
-          { path: 'SKILL.md', type: 'added', newHash: hash, newSize: byteLength(content) }
-        ],
-        diff: null,
-        contentPreview: content,
         stale: Boolean(staleReason),
         staleReason,
-        valid: !staleReason && !blocking
-      }
+        valid: !staleReason && !blocking,
+        fileStats: { added: 1, modified: 0, removed: 0 },
+        hasFileChanges: true,
+        hasContentPreview: true
+      }),
+      contentPreview: truncateString(content, PREVIEW_CONTENT_CAP),
+      contentPreviewTruncated: truncated,
+      filePage: async (offset, limit) => singleSkillAddedPage({ hash, size }, offset, limit),
+      skillDiff: async () => null
     }
-    case 'share': {
-      const source = findSkill(scan, proposal.sourceId)
-      const targetBot = scan.bots.find((bot) => bot.id === proposal.targetBotId)
-      const modeLabel = proposal.mode === 'symlink' ? '软链接' : '复制'
-      const title = `共享技能：${source?.name ?? proposal.sourceId} → bot「${targetBot?.name ?? proposal.targetBotId}」（${modeLabel}）`
-      if (!source) {
-        return emptyPreview(title, '共享技能。', `找不到源技能 ${proposal.sourceId}，请丢弃此提案。`)
-      }
-      if (!targetBot) {
-        return emptyPreview(title, '共享技能。', `找不到目标 bot ${proposal.targetBotId}，请丢弃此提案。`)
-      }
-      const sameBot = source.source === 'bot' && source.botId === targetBot.id
-      const dest = path.join(targetBot.skillsDir, source.dirName)
-      const destExists = Boolean(lstatSafe(dest))
-      const sameName = scan.skills.find(
-        (candidate) =>
-          candidate.source === 'bot' &&
-          candidate.botId === targetBot.id &&
-          normalizeSkillName(candidate.name) === normalizeSkillName(source.name)
-      )
-      const issues = analyzeSkillContent(source.content, { dirName: source.dirName })
-      const blocking = blockingIssues(issues).length > 0
-      const fileChanges: FileChange[] =
-        proposal.mode === 'copy' && !sameBot && !destExists && !sameName
-          ? source.files.map((file) => ({
-              path: file.path,
-              type: 'added' as const,
-              newHash: file.hash,
-              newSize: file.size
-            }))
-          : []
-      const staleReason = sameBot
-        ? '不能把技能共享给同一个 bot。'
-        : destExists
-          ? `目标 bot 已存在目录 skills/${source.dirName}`
-          : sameName
-            ? `目标 bot 已存在同名技能「${source.name}」（目录 ${sameName.dirName}）`
-            : undefined
-      const details =
-        proposal.mode === 'symlink'
-          ? [`创建目录软链接：${dest} → ${source.realDirPath}`, '内容始终与源目录一致']
-          : [`复制 ${source.files.length} 个文件到：${dest}`, `来源：${source.dirPath}`]
-      return {
+  }
+
+  if (proposal.kind === 'share') {
+    const source = findSkill(scan, proposal.sourceId)
+    const targetBot = scan.bots.find((bot) => bot.id === proposal.targetBotId)
+    const modeLabel = proposal.mode === 'symlink' ? '软链接' : '复制'
+    const title = `共享技能：${source?.name ?? proposal.sourceId} → bot「${targetBot?.name ?? proposal.targetBotId}」（${modeLabel}）`
+    if (!source) {
+      return emptyContext(title, '共享技能。', `找不到源技能 ${proposal.sourceId}，请丢弃此提案。`)
+    }
+    if (!targetBot) {
+      return emptyContext(title, '共享技能。', `找不到目标 bot ${proposal.targetBotId}，请丢弃此提案。`)
+    }
+    const sameBot = source.source === 'bot' && source.botId === targetBot.id
+    const dest = path.join(targetBot.skillsDir, source.dirName)
+    const destExists = Boolean(lstatSafe(dest))
+    const sameName = scan.skills.find(
+      (candidate) =>
+        candidate.source === 'bot' &&
+        candidate.botId === targetBot.id &&
+        normalizeSkillName(candidate.name) === normalizeSkillName(source.name)
+    )
+    const issues = analyzeSkillContent(source.content, { dirName: source.dirName })
+    const blocking = blockingIssues(issues).length > 0
+    const staleReason = sameBot
+      ? '不能把技能共享给同一个 bot。'
+      : destExists
+        ? `目标 bot 已存在目录 skills/${source.dirName}`
+        : sameName
+          ? `目标 bot 已存在同名技能「${source.name}」（目录 ${sameName.dirName}）`
+          : undefined
+    const copying = proposal.mode === 'copy'
+    const details = copying
+      ? [`复制 ${source.files.length} 个文件到：${dest}`, `来源：${source.dirPath}`]
+      : [`创建目录软链接：${dest} → ${source.realDirPath}`, '内容始终与源目录一致']
+    const truncated = source.content.length > PREVIEW_CONTENT_CAP
+    return {
+      summary: summarize({
         title,
-        description:
-          '共享会写入目标 bot 的生效目录（仅对新会话生效），并记录来源与导入版本。',
+        description: '共享会写入目标 bot 的生效目录（仅对新会话生效），并记录来源与导入版本。',
         details,
         issues,
         blocking,
-        fileChanges,
-        diff: null,
-        contentPreview: source.content,
         stale: Boolean(staleReason),
         staleReason,
-        valid: !staleReason && !blocking
-      }
+        valid: !staleReason && !blocking,
+        fileStats: copying
+          ? { added: source.files.length, modified: 0, removed: 0 }
+          : { added: 0, modified: 0, removed: 0 },
+        hasFileChanges: copying && source.files.length > 0,
+        hasContentPreview: true
+      }),
+      contentPreview: truncateString(source.content, PREVIEW_CONTENT_CAP),
+      contentPreviewTruncated: truncated,
+      filePage: async (offset, limit) =>
+        copying
+          ? buildFileChangePage({
+              fromFiles: [],
+              toFiles: source.files,
+              blobs: store.blobs,
+              offset,
+              limit,
+              omitSkillDiff: true
+            })
+          : emptyPage(offset, limit),
+      skillDiff: async () => null
     }
-    case 'disable': {
-      const skill = findSkill(scan, proposal.skillId)
-      if (!skill) {
-        return emptyPreview(
-          `停用技能（${proposal.skillId}）`,
-          '把技能目录移动到独立禁用目录 skills-disabled。',
-          '找不到目标技能（可能已被删除或移动），请丢弃此提案。'
-        )
-      }
-      const title = `停用技能：${skill.name}（移动到禁用目录）`
-      if (!skill.enabled) {
-        return emptyPreview(title, '把技能目录移动到独立禁用目录。', '技能已经处于停用状态，无需再次停用。')
-      }
-      const activeRoot = skill.source === 'global' ? config.globalSkillsDir : (scan.bots.find((b) => b.id === skill.botId)?.skillsDir ?? '')
-      const disabledRoot = disabledRootFor(activeRoot)
-      const dest = path.join(disabledRoot, skill.dirName)
-      const conflict = Boolean(lstatSafe(dest))
-      const issues = analyzeSkillContent(skill.content, { dirName: skill.dirName })
-      return {
+  }
+
+  if (proposal.kind === 'disable') {
+    const skill = findSkill(scan, proposal.skillId)
+    if (!skill) {
+      return emptyContext(
+        `停用技能（${proposal.skillId}）`,
+        '把技能目录移动到独立禁用目录 skills-disabled。',
+        '找不到目标技能（可能已被删除或移动），请丢弃此提案。'
+      )
+    }
+    const title = `停用技能：${skill.name}（移动到禁用目录）`
+    if (!skill.enabled) {
+      return emptyContext(title, '把技能目录移动到独立禁用目录。', '技能已经处于停用状态，无需再次停用。')
+    }
+    const activeRoot =
+      skill.source === 'global'
+        ? config.globalSkillsDir
+        : (scan.bots.find((bot) => bot.id === skill.botId)?.skillsDir ?? '')
+    const disabledRoot = disabledRootFor(activeRoot)
+    const dest = path.join(disabledRoot, skill.dirName)
+    const conflict = Boolean(lstatSafe(dest))
+    const issues = analyzeSkillContent(skill.content, { dirName: skill.dirName })
+    return {
+      summary: summarize({
         title,
         description:
           '把整个技能目录移动到独立的禁用目录（不被扫描加载）；发布前自动快照当前整目录，仅对新会话生效。',
@@ -488,74 +600,85 @@ async function previewProposal(
         ],
         issues,
         blocking: false,
-        fileChanges: [],
-        diff: null,
         stale: conflict,
         staleReason: conflict ? `禁用目录中已存在同名目录：${dest}` : undefined,
-        valid: !conflict
-      }
+        valid: !conflict,
+        fileStats: { added: 0, modified: 0, removed: 0 },
+        hasFileChanges: false,
+        hasContentPreview: false
+      })
     }
-    case 'enable': {
-      const skill = findSkill(scan, proposal.skillId)
-      if (!skill) {
-        return emptyPreview(
-          `启用技能（${proposal.skillId}）`,
-          '把技能从禁用目录移回生效目录。',
-          '找不到目标技能（可能已被删除或移动），请丢弃此提案。'
-        )
-      }
-      const title = `启用技能：${skill.name}（移回生效目录）`
-      if (skill.enabled) {
-        return emptyPreview(title, '把技能从禁用目录移回生效目录。', '技能已经处于启用状态，无需再次启用。')
-      }
-      const issues = analyzeSkillContent(skill.content, { dirName: skill.dirName })
-      if (skill.disabledLocation === 'legacy-file') {
-        const dest = path.join(skill.dirPath, 'SKILL.md')
-        const conflict = Boolean(lstatSafe(dest))
-        return {
+  }
+
+  if (proposal.kind === 'enable') {
+    const skill = findSkill(scan, proposal.skillId)
+    if (!skill) {
+      return emptyContext(
+        `启用技能（${proposal.skillId}）`,
+        '把技能从禁用目录移回生效目录。',
+        '找不到目标技能（可能已被删除或移动），请丢弃此提案。'
+      )
+    }
+    const title = `启用技能：${skill.name}（移回生效目录）`
+    if (skill.enabled) {
+      return emptyContext(title, '把技能从禁用目录移回生效目录。', '技能已经处于启用状态，无需再次启用。')
+    }
+    const issues = analyzeSkillContent(skill.content, { dirName: skill.dirName })
+    if (skill.disabledLocation === 'legacy-file') {
+      const dest = path.join(skill.dirPath, 'SKILL.md')
+      const conflict = Boolean(lstatSafe(dest))
+      return {
+        summary: summarize({
           title: `启用技能：${skill.name}（兼容旧停用文件）`,
           description: '把旧机制的 SKILL.md.disabled 重命名回 SKILL.md（仅对新会话生效）。',
           details: [`恢复文件：${dest}`, `来源：${skill.filePath}`],
           issues,
           blocking: false,
-          fileChanges: [],
-          diff: null,
           stale: conflict,
           staleReason: conflict ? '目录内同时存在 SKILL.md 与 SKILL.md.disabled，无法启用。' : undefined,
-          valid: !conflict
-        }
+          valid: !conflict,
+          fileStats: { added: 0, modified: 0, removed: 0 },
+          hasFileChanges: false,
+          hasContentPreview: false
+        })
       }
-      const activeRoot =
-        skill.source === 'global'
-          ? config.globalSkillsDir
-          : (scan.bots.find((b) => b.id === skill.botId)?.skillsDir ?? '')
-      const dest = path.join(activeRoot, skill.dirName)
-      const conflict = Boolean(lstatSafe(dest))
-      return {
+    }
+    const activeRoot =
+      skill.source === 'global'
+        ? config.globalSkillsDir
+        : (scan.bots.find((bot) => bot.id === skill.botId)?.skillsDir ?? '')
+    const dest = path.join(activeRoot, skill.dirName)
+    const conflict = Boolean(lstatSafe(dest))
+    return {
+      summary: summarize({
         title,
         description: '把整个技能目录从禁用目录移回生效目录并记录启用版本（仅对新会话生效）。',
         details: [`来源：${skill.dirPath}`, `生效目录：${dest}`],
         issues,
         blocking: false,
-        fileChanges: [],
-        diff: null,
         stale: conflict,
         staleReason: conflict ? `生效目录中已存在同名技能目录：${dest}` : undefined,
-        valid: !conflict
-      }
+        valid: !conflict,
+        fileStats: { added: 0, modified: 0, removed: 0 },
+        hasFileChanges: false,
+        hasContentPreview: false
+      })
     }
-    case 'delete': {
-      const skill = findSkill(scan, proposal.skillId)
-      if (!skill) {
-        return emptyPreview(
-          `删除技能（${proposal.skillId}）`,
-          '把技能目录移入回收站。',
-          '找不到目标技能（可能已被删除或移动），请丢弃此提案。'
-        )
-      }
-      const root = path.dirname(skill.dirPath)
-      const issues = analyzeSkillContent(skill.content, { dirName: skill.dirName })
-      return {
+  }
+
+  if (proposal.kind === 'delete') {
+    const skill = findSkill(scan, proposal.skillId)
+    if (!skill) {
+      return emptyContext(
+        `删除技能（${proposal.skillId}）`,
+        '把技能目录移入回收站。',
+        '找不到目标技能（可能已被删除或移动），请丢弃此提案。'
+      )
+    }
+    const root = path.dirname(skill.dirPath)
+    const issues = analyzeSkillContent(skill.content, { dirName: skill.dirName })
+    return {
+      summary: summarize({
         title: `删除技能：${skill.name}（移入回收站）`,
         description:
           '不硬删除：把整个技能目录移动到回收站（.trash）并保留版本历史，可在回收站恢复；仅对新会话生效。',
@@ -566,49 +689,41 @@ async function previewProposal(
         ],
         issues,
         blocking: false,
-        fileChanges: [],
-        diff: null,
         stale: false,
-        valid: true
-      }
+        valid: true,
+        fileStats: { added: 0, modified: 0, removed: 0 },
+        hasFileChanges: false,
+        hasContentPreview: false
+      })
     }
-    case 'rollback': {
-      const skill = findSkill(scan, proposal.skillId)
-      if (!skill) {
-        return emptyPreview(
-          `回退技能（${proposal.skillId}）`,
-          '整目录还原到指定版本。',
-          '找不到目标技能（可能已被删除或移动），请丢弃此提案。'
-        )
-      }
-      const versions = await loadStoredVersions(store, skill.id)
-      const index = versions.findIndex((version) => version.id === proposal.versionId)
-      if (index === -1) {
-        return emptyPreview(
-          `回退技能：${skill.name}`,
-          '整目录还原到指定版本。',
-          '找不到目标版本（历史可能已变化），请丢弃此提案。'
-        )
-      }
-      const version = versions[index]
-      let snapshot
-      try {
-        snapshot = (await loadVersionSnapshot(store, skill.id, version.id)).snapshot
-      } catch (error) {
-        return emptyPreview(
-          `回退技能：${skill.name}`,
-          '整目录还原到指定版本。',
-          error instanceof Error ? error.message : String(error)
-        )
-      }
-      const current = snapshotOf(skill)
-      const treeDiff = buildTreeDiff(current, snapshot)
-      const targetSkillFile = snapshot.files.find((file) => file.path === 'SKILL.md')
-      const targetBlob = targetSkillFile ? snapshot.contents[targetSkillFile.hash] : undefined
-      const targetText = targetBlob ? blobToText(targetBlob) : null
-      const issues = analyzeSkillContent(targetText ?? '', { dirName: skill.dirName })
-      const same = skill.treeHash === version.treeHash
-      return {
+  }
+
+  if (proposal.kind === 'rollback') {
+    const skill = findSkill(scan, proposal.skillId)
+    if (!skill) {
+      return emptyContext(
+        `回退技能（${proposal.skillId}）`,
+        '整目录还原到指定版本。',
+        '找不到目标技能（可能已被删除或移动），请丢弃此提案。'
+      )
+    }
+    const versions = await loadStoredVersions(store, skill.id)
+    const index = versions.findIndex((version) => version.id === proposal.versionId)
+    if (index === -1) {
+      return emptyContext(
+        `回退技能：${skill.name}`,
+        '整目录还原到指定版本。',
+        '找不到目标版本（历史可能已变化），请丢弃此提案。'
+      )
+    }
+    await storeBlobsForFiles(store.blobs, skill.files, skill.contents)
+    const version = versions[index]
+    const targetText = (await readSkillText(store.blobs, version.files)).text ?? ''
+    const issues = analyzeSkillContent(targetText, { dirName: skill.dirName })
+    const delta = diffTreeFiles(skill.files, version.files)
+    const same = skill.treeHash === version.treeHash
+    return {
+      summary: summarize({
         title: `回退技能：${skill.name} → v${index + 1}（整目录还原）`,
         description:
           '回退会先自动快照当前整棵目录，再把 SKILL.md 与全部资源文件还原到该版本（修改/新增恢复、多余文件删除）；仅对新会话生效。',
@@ -618,56 +733,74 @@ async function previewProposal(
         ],
         issues,
         blocking: false,
-        fileChanges: treeDiff.fileChanges,
-        diff: treeDiff.skillDiff.identical ? null : treeDiff.skillDiff,
         stale: same,
         staleReason: same ? '当前目录内容与该版本一致，无需回退。' : undefined,
-        valid: !same
-      }
+        valid: !same,
+        fileStats: {
+          added: delta.added.length,
+          modified: delta.modified.length,
+          removed: delta.removed.length
+        },
+        hasFileChanges: delta.added.length + delta.modified.length + delta.removed.length > 0,
+        hasContentPreview: false
+      }),
+      filePage: (offset, limit) =>
+        buildFileChangePage({
+          fromFiles: skill.files,
+          toFiles: version.files,
+          blobs: store.blobs,
+          offset,
+          limit,
+          omitSkillDiff: true
+        }),
+      skillDiff: async () => (same ? null : buildSkillDiff(skill.content, targetText))
     }
-    case 'restore': {
-      const trash = await loadTrash(store)
-      const entry = trash.find((item) => item.trashId === proposal.trashId)
-      if (!entry) {
-        return emptyPreview(
-          '恢复技能（从回收站）',
-          '把回收站中的技能移回原位置。',
-          '回收站记录已不存在（可能已恢复或丢弃），请丢弃此提案。'
-        )
-      }
-      const backupExists = Boolean(lstatSafe(entry.trashPath))
-      const occupied = Boolean(lstatSafe(entry.originalPath))
-      let issues: RiskIssue[] = []
-      try {
-        const activeFile = path.join(entry.trashPath, 'SKILL.md')
-        const disabledFile = path.join(entry.trashPath, 'SKILL.md.disabled')
-        const source = lstatSafe(activeFile) ? activeFile : lstatSafe(disabledFile) ? disabledFile : null
-        if (source) {
-          issues = analyzeSkillContent(fs.readFileSync(source, 'utf8'), {
-            dirName: path.basename(entry.originalPath)
-          })
-        }
-      } catch {
-        issues = []
-      }
-      const staleReason = !backupExists
-        ? '回收站中的备份目录已不存在。'
-        : occupied
-          ? `原位置已被占用：${entry.originalPath}`
-          : undefined
-      return {
-        title: `恢复技能：${entry.name}（从回收站）`,
-        description: '把回收站中的整个技能目录移回原位置并记录恢复版本；仅对新会话生效。',
-        details: [`备份目录：${entry.trashPath}`, `恢复到：${entry.originalPath}`],
-        issues,
-        blocking: false,
-        fileChanges: [],
-        diff: null,
-        stale: Boolean(staleReason),
-        staleReason,
-        valid: !staleReason
-      }
+  }
+
+  // restore
+  const trash = await loadTrash(store)
+  const entry = trash.find((item) => item.trashId === proposal.trashId)
+  if (!entry) {
+    return emptyContext(
+      '恢复技能（从回收站）',
+      '把回收站中的技能移回原位置。',
+      '回收站记录已不存在（可能已恢复或丢弃），请丢弃此提案。'
+    )
+  }
+  const backupExists = Boolean(lstatSafe(entry.trashPath))
+  const occupied = Boolean(lstatSafe(entry.originalPath))
+  let issues: RiskIssue[] = []
+  try {
+    const activeFile = path.join(entry.trashPath, 'SKILL.md')
+    const disabledFile = path.join(entry.trashPath, 'SKILL.md.disabled')
+    const source = lstatSafe(activeFile) ? activeFile : lstatSafe(disabledFile) ? disabledFile : null
+    if (source) {
+      issues = analyzeSkillContent(fs.readFileSync(source, 'utf8'), {
+        dirName: path.basename(entry.originalPath)
+      })
     }
+  } catch {
+    issues = []
+  }
+  const staleReason = !backupExists
+    ? '回收站中的备份目录已不存在。'
+    : occupied
+      ? `原位置已被占用：${entry.originalPath}`
+      : undefined
+  return {
+    summary: summarize({
+      title: `恢复技能：${entry.name}（从回收站）`,
+      description: '把回收站中的整个技能目录移回原位置并记录恢复版本；仅对新会话生效。',
+      details: [`备份目录：${entry.trashPath}`, `恢复到：${entry.originalPath}`],
+      issues,
+      blocking: false,
+      stale: Boolean(staleReason),
+      staleReason,
+      valid: !staleReason,
+      fileStats: { added: 0, modified: 0, removed: 0 },
+      hasFileChanges: false,
+      hasContentPreview: false
+    })
   }
 }
 
@@ -676,18 +809,56 @@ export async function buildProposalSummaries(
   store: StoreLike,
   proposals?: Proposal[],
   preScan?: ScanResult
-): Promise<ProposalSummary[]> {
+): Promise<ProposalListItem[]> {
   const list = proposals ?? (await loadProposals(store))
   const scan = preScan ?? scanSkills(config)
-  const out: ProposalSummary[] = []
+  const out: ProposalListItem[] = []
   for (const proposal of list) {
-    out.push({ ...proposal, preview: await previewProposal(config, store, scan, proposal) })
+    const context = await buildPreviewContext(config, store, scan, proposal)
+    out.push({ ...proposal, preview: context.summary })
   }
   out.sort((a, b) => b.createdAt - a.createdAt)
   return out
 }
 
-export function proposalSkillCounts(proposals: ProposalSummary[]): Map<string, number> {
+/** Builds one bounded page of a proposal's full preview (file changes page + SKILL.md diff). */
+export async function getProposalPreviewPage(
+  config: RootConfig,
+  store: StoreLike,
+  id: string,
+  fileOffset?: number,
+  fileLimit?: number
+): Promise<ProposalPreviewPage> {
+  const list = await loadProposals(store)
+  const proposal = list.find((item) => item.id === id)
+  if (!proposal) {
+    throw new SkillPanelError('not_found', '找不到待发布提案（可能已发布或丢弃，请刷新）。')
+  }
+  const scan = scanSkills(config)
+  const context = await buildPreviewContext(config, store, scan, proposal)
+  const limit = clampInt(fileLimit, 1, DIFF_PAGE_MAX, DIFF_PAGE_DEFAULT)
+  const offset = clampInt(fileOffset, 0, Number.MAX_SAFE_INTEGER, 0)
+  const page = context.filePage ? await context.filePage(offset, limit) : emptyPage(offset, limit)
+  const skillDiff = context.skillDiff ? await context.skillDiff() : null
+  return {
+    id: proposal.id,
+    ...context.summary,
+    fileChanges: page.fileChanges,
+    fileOffset: page.fileOffset,
+    fileLimit: page.fileLimit,
+    fileTotal: page.fileTotal,
+    hasMoreFiles: page.hasMoreFiles,
+    skillDiff,
+    ...(context.contentPreview !== undefined
+      ? {
+          contentPreview: context.contentPreview,
+          contentPreviewTruncated: Boolean(context.contentPreviewTruncated)
+        }
+      : {})
+  }
+}
+
+export function proposalSkillCounts(proposals: ProposalListItem[]): Map<string, number> {
   const counts = new Map<string, number>()
   for (const proposal of proposals) {
     let skillId: string | null = null

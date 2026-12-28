@@ -2,7 +2,6 @@ import { assert, test } from 'orca/testing'
 import type { StoredDraft, TreeSnapshot } from '../types'
 import { MemoryStore, makeTextSnapshot } from '../test-fixtures'
 import { bytesToBase64 } from './base64'
-import { blobStorageKey } from './blobs'
 import { blobToBytes } from './blobCodec'
 import {
   annotateVersion,
@@ -148,7 +147,7 @@ test('whole-tree snapshots keep binary files and report missing blobs', async ()
   assert.equal(binBlob?.encoding, 'base64')
   assert.deepEqual(Array.from(blobToBytes(binBlob!)), Array.from(bytes))
 
-  await store.delete(blobStorageKey(hash))
+  store.blobs.remove(hash)
   await assert.rejects(
     loadVersionSnapshot(store, 'global/bin', version.id),
     (error: unknown) => codeOf(error) === 'not_found'

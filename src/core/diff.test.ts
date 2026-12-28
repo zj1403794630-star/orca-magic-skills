@@ -7,7 +7,6 @@ test('identical text reports no differences', () => {
   assert.equal(result.adds, 0)
   assert.equal(result.dels, 0)
   assert.equal(result.unified, '')
-  assert.deepEqual(result.lines, [])
 })
 
 test('CRLF and LF compare equal', () => {
@@ -15,20 +14,15 @@ test('CRLF and LF compare equal', () => {
   assert.equal(result.identical, true)
 })
 
-test('line addition and removal are counted and numbered', () => {
+test('line addition and removal are counted', () => {
   const result = diffLines('a\nb\nc\n', 'a\nx\nb\nc\n')
   assert.equal(result.identical, false)
   assert.equal(result.adds, 1)
   assert.equal(result.dels, 0)
-  const added = result.lines.find((line) => line.type === 'add')
-  assert.equal(added?.text, 'x')
-  assert.equal(added?.newLine, 2)
-  assert.equal(added?.oldLine, null)
   assert.match(result.unified, /\n\+x/)
 
   const removed = diffLines('a\nb\nc\n', 'a\nc\n')
   assert.equal(removed.dels, 1)
-  assert.equal(removed.lines.find((line) => line.type === 'del')?.text, 'b')
   assert.match(removed.unified, /\n-b/)
 })
 

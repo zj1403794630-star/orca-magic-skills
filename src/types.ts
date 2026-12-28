@@ -5,6 +5,8 @@ export type SkillSource = 'global' | 'bot'
 export type RootConfig = {
   botsDir: string
   globalSkillsDir: string
+  /** Directory on disk holding content-addressed snapshot blobs (default ~/.orca/skill-panel/blobs). */
+  blobDir?: string
 }
 
 export type BotInfo = {
@@ -90,7 +92,15 @@ export type FileChange = {
   newSize?: number
   /** Unified diff for modified UTF-8 text files under the inline size cap. */
   diff?: DiffResult
+  /** The inline diff was skipped (binary, too large, or page byte budget reached). */
+  diffOmitted?: boolean
   binary?: boolean
+}
+
+export type FileChangeStats = {
+  added: number
+  modified: number
+  removed: number
 }
 
 export type VersionSummary = {
@@ -137,14 +147,9 @@ export type SkillSummary = {
   activeVersionId?: string
   /** Number of pending proposals (drafts) that target this skill. */
   pendingProposalCount: number
+  /** 1-based index of the active version in chronological order, when matched. */
+  activeVersionNumber?: number
   provenance?: Provenance
-}
-
-export type DiffLine = {
-  type: 'same' | 'add' | 'del'
-  text: string
-  oldLine: number | null
-  newLine: number | null
 }
 
 export type DiffResult = {
@@ -153,21 +158,20 @@ export type DiffResult = {
   dels: number
   unified: string
   truncated: boolean
-  lines: DiffLine[]
 }
 
+/** Slim skill detail returned by `skills.detail`; content/versions/diffs are lazy requests. */
 export type SkillDetail = {
   summary: SkillSummary
-  content: string
+  /** First page of the skill's resource files (see `skills.files` for more). */
   resources: SkillResource[]
-  versions: VersionSummary[]
+  resourceTotal: number
+  hasMoreResources: boolean
   provenance?: Provenance
-  /** Disk content differs from the newest recorded version. */
+  /** The skill directory tree differs from the newest recorded version. */
   pendingChange: boolean
-  /** SKILL.md content diff against the newest snapshot, when SKILL.md changed. */
-  pendingDiff: DiffResult | null
-  /** File-level changes between the active directory tree and the newest snapshot. */
-  pendingFileChanges: FileChange[]
+  /** Number of files changed between the current tree and the newest snapshot. */
+  pendingFileCount: number
   /** Only resource files differ from the newest recorded version (SKILL.md unchanged). */
   pendingResourcesChanged: boolean
 }
@@ -242,7 +246,7 @@ export type TrashEntry = {
 export type RefreshResult = {
   skills: SkillSummary[]
   bots: BotInfo[]
-  proposals: ProposalSummary[]
+  proposals: ProposalListItem[]
   sharing: SharingGroup[]
   relations: Relation[]
   trash: TrashEntry[]
@@ -259,6 +263,10 @@ export type DiffRequest = {
   from: string
   /** Version id, or `current` for the live disk content. */
   to: string
+  /** Page of file-level changes to return (default 0). */
+  fileOffset?: number
+  /** Maximum file changes per page (default 15, max 40). */
+  fileLimit?: number
 }
 
 export type DiffResponse = {
@@ -266,10 +274,61 @@ export type DiffResponse = {
   toLabel: string
   fromHash: string
   toHash: string
-  /** SKILL.md content diff. */
+  /** SKILL.md content diff (unified output capped; `lines` is never sent). */
   diff: DiffResult
-  /** File-level added/removed/modified entries across the whole skill directory. */
+  /** Page of file-level added/removed/modified entries. */
   fileChanges: FileChange[]
+  fileStats: FileChangeStats
+  fileTotal: number
+  fileOffset: number
+  fileLimit: number
+  hasMoreFiles: boolean
+}
+
+/** Page of version metadata returned by `history.versions` (newest first). */
+export type VersionPage = {
+  id: string
+  versions: VersionSummary[]
+  total: number
+  offset: number
+  limit: number
+  hasMore: boolean
+}
+
+/** Page of a skill directory manifest returned by `skills.files`. */
+export type ResourcePage = {
+  id: string
+  files: SkillResource[]
+  total: number
+  offset: number
+  limit: number
+  hasMore: boolean
+}
+
+/** One page of a file's content returned by `skills.fileContent`. */
+export type FileContentChunk = {
+  id: string
+  path: string
+  encoding: FileEncoding
+  offset: number
+  limit: number
+  totalLength: number
+  content: string
+  hasMore: boolean
+}
+
+/** Paged file-level diff of the live directory against the newest snapshot. */
+export type PendingDiffPage = {
+  id: string
+  pendingChange: boolean
+  pendingResourcesChanged: boolean
+  diff: DiffResult | null
+  fileChanges: FileChange[]
+  fileStats: FileChangeStats
+  fileTotal: number
+  fileOffset: number
+  fileLimit: number
+  hasMoreFiles: boolean
 }
 
 /** Whole-directory snapshot of a skill at one point in time. */
@@ -355,21 +414,33 @@ export type CreateProposalInput =
   | { kind: 'rollback'; skillId: string; versionId: string; note?: string }
   | { kind: 'restore'; trashId: string; note?: string }
 
-export type ProposalPreview = {
+export type ProposalPreviewSummary = {
   title: string
   description: string
   details: string[]
   issues: RiskIssue[]
-  /** Error-level issues block publishing this proposal. */
   blocking: boolean
-  fileChanges: FileChange[]
-  /** SKILL.md content diff when meaningful. */
-  diff: DiffResult | null
-  /** Generated or source SKILL.md text shown for create/share proposals. */
-  contentPreview?: string
   stale: boolean
   staleReason?: string
   valid: boolean
+  fileStats: FileChangeStats
+  hasFileChanges: boolean
+  hasContentPreview: boolean
 }
 
-export type ProposalSummary = Proposal & { preview: ProposalPreview }
+/** Lightweight row returned in `skills.refresh`; heavy previews are loaded lazily. */
+export type ProposalListItem = Proposal & { preview: ProposalPreviewSummary }
+
+/** Paged proposal preview returned by `proposal.preview`. */
+export type ProposalPreviewPage = ProposalPreviewSummary & {
+  id: string
+  fileChanges: FileChange[]
+  fileOffset: number
+  fileLimit: number
+  fileTotal: number
+  hasMoreFiles: boolean
+  /** SKILL.md content diff (capped), when applicable. */
+  skillDiff: DiffResult | null
+  contentPreview?: string
+  contentPreviewTruncated?: boolean
+}

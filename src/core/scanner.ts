@@ -56,6 +56,13 @@ export type ScanResult = {
   warnings: string[]
 }
 
+export function defaultBlobDir(): string {
+  const envDir = process.env.SKILL_PANEL_BLOB_DIR
+  return envDir && envDir.trim() !== ''
+    ? path.resolve(envDir)
+    : path.join(os.homedir(), '.orca', 'skill-panel', 'blobs')
+}
+
 export function defaultRoots(): RootConfig {
   const home = os.homedir()
   const envBots = process.env.SKILL_PANEL_BOTS_DIR
@@ -63,7 +70,8 @@ export function defaultRoots(): RootConfig {
   return {
     botsDir: envBots && envBots.trim() !== '' ? envBots : path.join(home, '.orca', 'bots'),
     globalSkillsDir:
-      envGlobal && envGlobal.trim() !== '' ? envGlobal : path.join(home, '.qoder-cn', 'skills')
+      envGlobal && envGlobal.trim() !== '' ? envGlobal : path.join(home, '.qoder-cn', 'skills'),
+    blobDir: defaultBlobDir()
   }
 }
 
@@ -75,7 +83,15 @@ export function parseRoots(value: unknown): RootConfig | null {
   const globalSkillsDir = record.globalSkillsDir
   if (typeof botsDir !== 'string' || botsDir.trim() === '') return null
   if (typeof globalSkillsDir !== 'string' || globalSkillsDir.trim() === '') return null
-  return { botsDir: path.resolve(botsDir), globalSkillsDir: path.resolve(globalSkillsDir) }
+  const blobDir =
+    typeof record.blobDir === 'string' && record.blobDir.trim() !== ''
+      ? path.resolve(record.blobDir)
+      : undefined
+  return {
+    botsDir: path.resolve(botsDir),
+    globalSkillsDir: path.resolve(globalSkillsDir),
+    ...(blobDir ? { blobDir } : {})
+  }
 }
 
 export function makeSkillId(source: SkillSource, botId: string | undefined, dirName: string): string {

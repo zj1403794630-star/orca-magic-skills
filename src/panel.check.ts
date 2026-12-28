@@ -10,14 +10,17 @@ import { computeTreeHash } from './core/tree'
 
 const fixtureRoot = path.join(os.tmpdir(), 'orca-skill-panel-check-fixture')
 
-function resetFixture(name: string): { botsDir: string; globalSkillsDir: string } {
+type CheckRoots = { botsDir: string; globalSkillsDir: string; blobDir: string }
+
+function resetFixture(name: string): CheckRoots {
   const root = path.join(fixtureRoot, name)
   fs.rmSync(root, { recursive: true, force: true })
   const botsDir = path.join(root, 'bots')
   const globalSkillsDir = path.join(root, 'global-skills')
+  const blobDir = path.join(root, 'blobs')
   fs.mkdirSync(botsDir, { recursive: true })
   fs.mkdirSync(globalSkillsDir, { recursive: true })
-  return { botsDir, globalSkillsDir }
+  return { botsDir, globalSkillsDir, blobDir }
 }
 
 function writeJson(target: string, value: unknown): void {
@@ -152,12 +155,13 @@ const draftedStorage: Record<string, unknown> = {}
   ]
 }
 
-function rootsStorage(
-  current: { botsDir: string; globalSkillsDir: string },
-  extra: Record<string, unknown> = {}
-) {
+function rootsStorage(current: CheckRoots, extra: Record<string, unknown> = {}) {
   return {
-    'sp.config': { botsDir: current.botsDir, globalSkillsDir: current.globalSkillsDir },
+    'sp.config': {
+      botsDir: current.botsDir,
+      globalSkillsDir: current.globalSkillsDir,
+      blobDir: current.blobDir
+    },
     ...extra
   }
 }
