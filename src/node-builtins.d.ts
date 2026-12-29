@@ -63,6 +63,30 @@ declare module 'node:os' {
   export function tmpdir(): string
 }
 
+declare module 'node:child_process' {
+  export type ChildStream = {
+    setEncoding(encoding: 'utf8'): void
+    on(event: 'data', listener: (chunk: string) => void): ChildStream
+  }
+  export type ChildProcess = {
+    stdout: ChildStream | null
+    stderr: ChildStream | null
+    on(event: 'error', listener: (error: Error) => void): ChildProcess
+    on(event: 'close', listener: (code: number | null) => void): ChildProcess
+    kill(signal?: string): boolean
+  }
+  export type SpawnOptions = {
+    windowsHide?: boolean
+    stdio?: ReadonlyArray<'ignore' | 'pipe' | 'inherit'>
+    env?: Record<string, string | undefined>
+  }
+  export function spawn(
+    command: string,
+    args?: readonly string[],
+    options?: SpawnOptions
+  ): ChildProcess
+}
+
 declare module 'node:zlib' {
   export function inflateRawSync(
     buffer: Uint8Array,

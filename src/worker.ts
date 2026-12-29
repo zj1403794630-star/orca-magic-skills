@@ -13,6 +13,7 @@ import {
   type FileChangePageResult
 } from './core/diffPage'
 import { errorMessage, SkillPanelError } from './core/errors'
+import { pickPathDialog, type FileDialogDeps } from './core/fileDialog'
 import {
   loadTrash,
   readImportRecord,
@@ -82,6 +83,22 @@ import type {
 
 /** Storage key a check scenario or test can seed to point the worker at fixture directories. */
 export const ROOTS_STORAGE_KEY = 'sp.config'
+
+/** Test-only seam: lets tests mock the PowerShell spawn used by the native path pickers. */
+let fileDialogDeps: FileDialogDeps = {}
+
+export function setFileDialogDepsForTests(deps: FileDialogDeps | null): void {
+  fileDialogDeps = deps ?? {}
+}
+
+function pickDialogInput(input: unknown): { title?: string; defaultPath?: string } {
+  if (typeof input !== 'object' || input === null) return {}
+  const record = input as Record<string, unknown>
+  return {
+    ...(typeof record.title === 'string' ? { title: record.title } : {}),
+    ...(typeof record.defaultPath === 'string' ? { defaultPath: record.defaultPath } : {})
+  }
+}
 
 /** Drops `undefined` fields so answers are plain JSON in every runtime (mock host validates it). */
 function toPlainJson<T>(value: T): T {
@@ -471,6 +488,26 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('import.inspect', async (input) =>
     guard(async () => inspectImportSource(await config(), input ?? {}))
+  )
+
+  orca.panels.handle('import.pickFolder', async (input) =>
+    guard(async () => {
+      const options = pickDialogInput(input)
+      return pickPathDialog(
+        { kind: 'folder', title: options.title ?? '选择技能文件夹', defaultPath: options.defaultPath },
+        fileDialogDeps
+      )
+    })
+  )
+
+  orca.panels.handle('import.pickZip', async (input) =>
+    guard(async () => {
+      const options = pickDialogInput(input)
+      return pickPathDialog(
+        { kind: 'zip', title: options.title ?? '选择 ZIP 压缩包', defaultPath: options.defaultPath },
+        fileDialogDeps
+      )
+    })
   )
 
   orca.panels.handle('proposal.create', async (input) =>

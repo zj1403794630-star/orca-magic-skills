@@ -796,3 +796,115 @@ test('import rejects invalid sources, symlink escapes, zip traversal and risk-bl
     await instance.deactivate()
   })
 })
+
+test('import auto-detects local directory vs .zip from sourcePath and rejects other files', async () => {
+  await withWorkspace(async (ws) => {
+    const skillsDir = ws.addBot('bot-1', '一号')
+    const dirSource = path.join(ws.root, 'incoming', 'auto-skill-dir')
+    writeSourceSkill(dirSource, {
+      'SKILL.md': '---\nname: auto-skill\ndescription: 自动识别目录\n---\n\n# auto\n',
+      'scripts/run.sh': 'echo dir\n'
+    })
+    // Uppercase extension exercises case-insensitive .zip detection.
+    const zipUpper = path.join(ws.root, 'incoming', 'Auto-Skill.ZIP')
+    fs.mkdirSync(path.dirname(zipUpper), { recursive: true })
+    fs.writeFileSync(
+      zipUpper,
+      buildZip([
+        {
+          name: 'SKILL.md',
+          data: '---\nname: auto-zip\ndescription: 自动识别压缩包\n---\n\n# zip\n',
+          method: 0
+        },
+        { name: 'scripts/run.sh', data: 'echo zip\n', method: 8 }
+      ])
+    )
+    const textFile = path.join(ws.root, 'incoming', 'not-a-skill.txt')
+    fs.writeFileSync(textFile, 'hello', 'utf8')
+
+    const { instance } = await mountOn(ws)
+    await instance.request('skills.refresh')
+
+    // No sourceKind: a directory is detected as `dir`.
+    const dirInspect = await instance.request('import.inspect', {
+      sourcePath: dirSource,
+      scope: 'bot',
+      botId: 'bot-1'
+    })
+    assert.equal(dirInspect.sourceKind, 'dir')
+    assert.equal(dirInspect.valid, true)
+    assert.equal(dirInspect.name, 'auto-skill')
+    assert.equal(dirInspect.fileCount, 2)
+
+    // Explicit `auto` behaves the same and detects .ZIP (uppercase) as `zip`.
+    const autoZipInspect = await instance.request('import.inspect', {
+      sourceKind: 'auto',
+      sourcePath: zipUpper,
+      scope: 'bot',
+      botId: 'bot-1'
+    })
+    assert.equal(autoZipInspect.sourceKind, 'zip')
+    assert.equal(autoZipInspect.valid, true)
+    assert.equal(autoZipInspect.name, 'auto-zip')
+    assert.equal(autoZipInspect.fileCount, 2)
+
+    // Proposal creation also auto-detects and stores the resolved kind.
+    const created = await instance.request('proposal.create', {
+      kind: 'import',
+      sourcePath: zipUpper,
+      scope: 'bot',
+      botId: 'bot-1'
+    })
+    const proposal = (await instance.request('skills.refresh')).proposals.find(
+      (item) => item.id === created.id
+    )
+    assert.ok(proposal)
+    assert.equal(proposal.kind, 'import')
+    if (proposal.kind !== 'import') throw new Error('expected import proposal')
+    assert.equal(proposal.sourceKind, 'zip')
+    assert.equal(proposal.sourcePath, zipUpper)
+
+    const published = await instance.request('proposal.publish', { id: created.id, note: '' })
+    assert.equal(published.kind, 'import')
+    assert.equal(fs.readFileSync(path.join(skillsDir, 'auto-zip', 'scripts', 'run.sh'), 'utf8'), 'echo zip\n')
+    const imported = (await instance.request('skills.refresh')).skills.find(
+      (skill) => skill.id === 'bot/bot-1/auto-zip'
+    )
+    assert.equal(imported?.importSource?.sourceKind, 'zip')
+
+    // Other files (and missing paths) are rejected with a clear message.
+    const badInspect = await instance.request('import.inspect', {
+      sourcePath: textFile,
+      scope: 'global'
+    })
+    assert.equal(badInspect.valid, false)
+    assert.match(badInspect.errors[0] ?? '', /不是技能目录，也不是 \.zip 压缩包/)
+    await assert.rejects(
+      instance.request('proposal.create', {
+        kind: 'import',
+        sourcePath: textFile,
+        scope: 'global'
+      }),
+      (error: unknown) =>
+        codeOf(error) === 'invalid_params' &&
+        /不是技能目录，也不是 \.zip 压缩包/.test((error as Error).message)
+    )
+
+    const missingInspect = await instance.request('import.inspect', {
+      sourcePath: path.join(ws.root, 'incoming', 'does-not-exist'),
+      scope: 'global'
+    })
+    assert.equal(missingInspect.valid, false)
+    assert.match(missingInspect.errors[0] ?? '', /来源路径不存在/)
+
+    // Explicit kind mismatch still rejects with the existing source-specific error.
+    const wrongKind = await instance.request('import.inspect', {
+      sourceKind: 'zip',
+      sourcePath: dirSource,
+      scope: 'global'
+    })
+    assert.equal(wrongKind.valid, false)
+    assert.match(wrongKind.errors[0] ?? '', /不是 ZIP 压缩包/)
+    await instance.deactivate()
+  })
+})

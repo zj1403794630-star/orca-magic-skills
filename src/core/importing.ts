@@ -8,6 +8,7 @@ import type {
   ImportFileSummary,
   ImportInspection,
   ImportSourceKind,
+  ImportSourceKindInput,
   RiskIssue,
   RootConfig,
   SkillSource,
@@ -237,15 +238,39 @@ function capIssues(issues: RiskIssue[]): RiskIssue[] {
   return [...errors, ...warnings].slice(0, IMPORT_MAX_ISSUES)
 }
 
-/** Loads and validates a local directory or zip archive as a skill snapshot. */
-export function loadImportSource(sourceKind: ImportSourceKind, rawPath: string): LoadedImportSource {
-  if (sourceKind !== 'dir' && sourceKind !== 'zip') {
-    throw invalid('来源类型只能是本地技能目录（dir）或 ZIP 压缩包（zip）。')
+/**
+ * Resolves the source kind: explicit `dir`/`zip` stays as given; `auto`/omitted detects from the
+ * path (directory vs `.zip` file).
+ */
+export function resolveImportSourceKind(
+  rawPath: string,
+  requested?: ImportSourceKindInput | null
+): ImportSourceKind {
+  if (requested === 'dir' || requested === 'zip') return requested
+  if (requested !== undefined && requested !== null && requested !== 'auto') {
+    throw invalid('来源类型只能是自动识别（auto）、本地技能目录（dir）或 ZIP 压缩包（zip）。')
   }
   if (typeof rawPath !== 'string' || rawPath.trim() === '') {
     throw invalid('请填写来源路径。')
   }
   const sourcePath = path.resolve(rawPath.trim())
+  const stat = statSafe(sourcePath)
+  if (!stat) throw invalid(`来源路径不存在：${sourcePath}`)
+  if (stat.isDirectory()) return 'dir'
+  if (stat.isFile() && path.extname(sourcePath).toLowerCase() === '.zip') return 'zip'
+  throw invalid(`来源路径不是技能目录，也不是 .zip 压缩包：${sourcePath}`)
+}
+
+/** Loads and validates a local directory or zip archive as a skill snapshot. */
+export function loadImportSource(
+  sourceKindInput: ImportSourceKindInput | undefined,
+  rawPath: string
+): LoadedImportSource {
+  if (typeof rawPath !== 'string' || rawPath.trim() === '') {
+    throw invalid('请填写来源路径。')
+  }
+  const sourcePath = path.resolve(rawPath.trim())
+  const sourceKind = resolveImportSourceKind(sourcePath, sourceKindInput)
   const rawFiles = sourceKind === 'dir' ? readDirectorySource(sourcePath) : readZipSource(sourcePath)
   rawFiles.sort((a, b) => compareTreePaths(a.path, b.path))
   const skillRaw = rawFiles.find((file) => file.path === SKILL_FILE)
@@ -397,10 +422,18 @@ export function inspectImportSource(
   config: RootConfig,
   input: ImportInspectInput
 ): ImportInspection {
-  const sourceKind: ImportSourceKind | null =
-    input.sourceKind === 'dir' || input.sourceKind === 'zip' ? input.sourceKind : null
-  if (!sourceKind) {
-    throw invalid('来源类型只能是本地技能目录（dir）或 ZIP 压缩包（zip）。')
+  const requestedKind = input.sourceKind
+  const hasRequestedKind =
+    requestedKind !== undefined &&
+    requestedKind !== null &&
+    requestedKind !== '' &&
+    requestedKind !== 'auto'
+  if (
+    hasRequestedKind &&
+    requestedKind !== 'dir' &&
+    requestedKind !== 'zip'
+  ) {
+    throw invalid('来源类型只能是自动识别（auto）、本地技能目录（dir）或 ZIP 压缩包（zip）。')
   }
   const scope: SkillSource | null =
     input.scope === 'global' || input.scope === 'bot' ? input.scope : null
@@ -412,9 +445,15 @@ export function inspectImportSource(
       : undefined
   const fileOffset = clampInt(input.fileOffset, 0, Number.MAX_SAFE_INTEGER, 0)
   const fileLimit = clampInt(input.fileLimit, 1, IMPORT_FILES_PAGE_MAX, IMPORT_FILES_PAGE_DEFAULT)
+  const hintKind: ImportSourceKind =
+    requestedKind === 'dir' || requestedKind === 'zip'
+      ? requestedKind
+      : sourcePathRaw.toLowerCase().endsWith('.zip')
+        ? 'zip'
+        : 'dir'
 
   const base: ImportInspection = {
-    sourceKind,
+    sourceKind: hintKind,
     sourcePath: sourcePathRaw,
     scope,
     botId,
@@ -439,7 +478,10 @@ export function inspectImportSource(
 
   let loaded: LoadedImportSource
   try {
-    loaded = loadImportSource(sourceKind, sourcePathRaw)
+    loaded = loadImportSource(
+      hasRequestedKind ? (requestedKind as ImportSourceKind) : 'auto',
+      sourcePathRaw
+    )
   } catch (error) {
     if (error instanceof SkillPanelError) {
       return { ...base, errors: [error.message] }
@@ -454,6 +496,7 @@ export function inspectImportSource(
     if (error instanceof SkillPanelError) {
       return {
         ...base,
+        sourceKind: loaded.sourceKind,
         sourcePath: loaded.sourcePath,
         name: loaded.name,
         description: truncateString(loaded.description, 400),
@@ -486,6 +529,7 @@ export function inspectImportSource(
   const truncated = loaded.skillContent.length > PREVIEW_CONTENT_CAP
   return {
     ...base,
+    sourceKind: loaded.sourceKind,
     valid: conflictReason === null && !loaded.blocking,
     ...(conflictReason !== null ? { conflictReason } : {}),
     sourcePath: loaded.sourcePath,

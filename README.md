@@ -4,7 +4,7 @@ Orca 右侧栏插件：扫描并管理 Orca bot 的技能，提供**统一待发
 
 > 核心机制：
 > - **所有写操作统一走「待发布提案 → 确认发布」**：编辑、新建技能、导入技能（本地目录 / ZIP 压缩包）、共享（复制/软链接）、停用/启用、删除、回退、恢复都先只生成一条待发布提案（保存在插件存储，不改动生效目录/技能文件）；每条提案带**文件级差异预览、风险检查与有效性检查**。只有点击「发布提案」并在确认框中再次确认后，才会写入磁盘/移动目录并记录版本；提案可随时丢弃。
-> - **导入技能 = 来源校验/预览 → 快照 → 提案 → 发布**：`import.inspect` 先校验来源（SKILL.md frontmatter、路径安全、文件数/大小限制、风险检查、目标冲突）并返回分页预览；生成导入提案时把来源整棵树（含脚本、资源与二进制）快照到内容寻址 blob store 并固定为提案内容，发布时直接写入目标 bot/`全局` 的 `skills/` 目录并记录 `import` 版本；目标已存在同名技能/目录时拒绝且绝不覆盖。
+> - **导入技能 = 选目标 bot → 打开文件夹（系统原生选择框）→ 自动预览 → 确认导入 → 提案 → 发布**：`import.pickFolder` / `import.pickZip` 由 trusted-worker 在 Windows 上以 PowerShell `-STA` 弹出置顶的原生文件夹/文件选择框（异步、带超时、可单测 mock spawn；取消返回空路径），非 Windows/失败时保留折叠的「手动输入 / 粘贴路径」兜底。`import.inspect` 自动识别来源类型（目录或 `.zip`），先校验来源（SKILL.md frontmatter、路径安全、文件数/大小限制、风险检查、目标冲突）并返回分页预览；生成导入提案时把来源整棵树（含脚本、资源与二进制）快照到内容寻址 blob store 并固定为提案内容，发布时直接写入目标 bot/`全局` 的 `skills/` 目录并记录 `import` 版本；目标已存在同名技能/目录时拒绝且绝不覆盖。
 > - **版本快照覆盖整个技能目录**：SKILL.md + scripts/、references/、assets/ 等所有子目录与文件（递归，含二进制），内容寻址去重存储；回退时把整个目录还原到该版本状态（新增/修改/删除文件全部处理）。
 > - **发布前自动快照**：任何会改动已有技能目录的发布（编辑、停用/启用、删除、回退）都会先把当前整目录树记录为版本（若尚未快照）；发布只对**之后新开的会话**生效，运行中的旧会话不受影响。
 > - **停用 = 移动整个技能目录到独立禁用目录**：`<技能根目录>-disabled/<目录名>/`（默认 `~/.qoder-cn/skills-disabled/`、`~/.orca/bots/<bot>/skills-disabled/`），不被扫描加载；面板有「已停用技能」区域可查看并一键生成启用提案移回。旧的 `SKILL.md.disabled` 机制继续兼容显示，可通过启用提案恢复。
@@ -36,12 +36,14 @@ Orca 右侧栏插件：扫描并管理 Orca bot 的技能，提供**统一待发
      - **删除（生成提案）**：生成 `delete` 提案；发布后把整个技能目录移入所在根目录的 `.trash/` 回收站（不硬删）。
      - **版本历史**：跳到「版本与变更」页。
    - 新建技能：表单生成 `create` 提案（含生成的 SKILL.md 内容预览、风险检查）；发布后才创建目录与 SKILL.md 并记录初始版本。
-   - **导入技能**：工具栏「导入技能」打开表单，选择目标（扫描出的某个 bot，或「全局」）、来源类型与来源路径：
+   - **导入技能**：工具栏「导入技能」打开极简导入区（不再有独立的「目标位置」「来源类型」字段）：
+     - **第 1 步 选择目标 bot**：一个清晰的下拉选择，选项来自扫描到的 bots（`Bot：名称（id）`）另含「全局（~/.qoder-cn/skills）」；打开导入区时默认选中当前「来源筛选」的 bot（筛选为全局时默认全局），否则默认第一个扫描到的 bot。
+     - **第 2 步 选文件夹**：主按钮「打开文件夹…」调用 `import.pickFolder`，由 worker 在 Windows 上用 PowerShell `-STA` 弹出系统原生 `FolderBrowserDialog`（置顶、异步 spawn 不阻塞其他请求、默认 110 秒超时后关闭，取消返回空路径且不报错）；次要入口「选择 zip 文件…」调用 `import.pickZip` 弹出原生 `OpenFileDialog`（过滤 `*.zip`）。非 Windows、超时或启动失败时在导入区内联显示清晰错误，并提供折叠的「手动输入 / 粘贴路径（备用）」兜底（可手动填写目录或 `.zip` 路径后点击「预览路径」）。
+     - **第 3 步 自动预览**：选中路径后自动调用 `import.inspect`（**不再要求选择来源类型**：由 worker 按来源路径自动识别——目录按本地技能目录，`.zip` 文件按 ZIP 压缩包，支持 `.ZIP` 大写扩展名；其他文件/不存在路径返回清晰错误）。同时保留显式 `sourceKind: 'dir' | 'zip' | 'auto'` 参数以兼容旧调用方。预览卡片显示技能名称/描述、来源类型徽标、规范化后的目录名与目标路径、文件数/总大小/资源与二进制数量、风险检查结果、目标冲突提示，以及**分页文件清单**（每页最多 40 个，支持「加载更多文件」）与 SKILL.md 内容预览；响应保持远小于 256KiB。切换目标 bot 会自动按新目标重新预览。
+     - **第 4 步 导入**：确认预览有效后点击「导入（生成待发布提案）」生成 `import` 待发布提案（来源整棵树快照写入 blob store，manifest 以内容寻址保存，提案只带摘要与来源信息），跳转「待发布」页签；发布前不会写入目标目录。可在「待发布」或提案卡片丢弃。预览不可导入时按钮禁用并显示原因。
      - 来源支持**本地技能目录**（目录根下直接含 `SKILL.md` 及 scripts/、references/、assets/ 等资源）和 **`.zip` 压缩包**（`SKILL.md` 位于压缩包根目录或唯一顶层目录内，支持 stored/deflate 条目）。
-     - 点击「预览来源」调用 `import.inspect`，显示技能名称/描述、规范化后的目录名与将写入路径、文件数/总大小/资源与二进制数量、风险检查结果、目标冲突提示，以及**分页文件清单**（每页最多 40 个，支持「加载更多文件」）与 SKILL.md 内容预览；响应保持远小于 256KiB。
      - 校验：来源必须含合法 `SKILL.md`（frontmatter 非空 `name` 与 `description`）；目录名按 frontmatter `name`（回退来源目录/压缩包名）规范化为安全小写目录名（仅 `[a-z0-9._-]`，≤64 字符，规避 Windows 保留名）；限制与快照一致：最多 501 个文件（含 SKILL.md，即最多 500 个资源）、单文件 ≤ 25MB、总大小 ≤ 50MB、ZIP ≤ 100MB 且条目 ≤ 2000；跳过 `.` 开头条目/目录与 `__MACOSX`；目录来源中的符号链接必须解析在来源目录内（逃逸即拒绝），ZIP 中的符号链接/加密/分卷/ZIP64 条目直接拒绝；路径穿越（`..`）、绝对路径、重复路径、Windows 非法文件名字一律拒绝。
-     - 目标冲突：目标目录已存在同名目录，或目标 bot/全局已存在同 `name`（不区分大小写）或同目录名技能时，预览显示冲突且「生成导入提案」禁用；`proposal.create` 与 `publish` 也会再次校验并返回 `conflict`，**绝不静默覆盖**。
-     - 确认预览有效后点击「生成导入提案」：生成 `import` 待发布提案（来源整棵树快照写入 blob store，manifest 以内容寻址保存，提案只带摘要与来源信息），跳转「待发布」页签；发布前不会写入目标目录。可在「待发布」或提案卡片丢弃。
+     - 目标冲突：目标目录已存在同名目录，或目标 bot/全局已存在同 `name`（不区分大小写）或同目录名技能时，预览显示冲突且「导入（生成待发布提案）」禁用；`proposal.create` 与 `publish` 也会再次校验并返回 `conflict`，**绝不静默覆盖**。
      - 发布后新技能出现在技能列表与详情：列表/详情标记「从本地目录导入 / 从 ZIP 压缩包导入」，详情「导入来源」记录显示来源类型、来源路径、文件数与导入时间；版本时间线记录 `import` 版本（来源信息写入版本说明）。
    - 回收站：列出删除到 `.trash/` 的目录，可「恢复（生成提案）」，发布后移回原位置并记录恢复版本。
 
@@ -132,7 +134,7 @@ Orca 右侧栏插件：扫描并管理 Orca bot 的技能，提供**统一待发
 src/
   protocol.ts          面板 ↔ worker 契约：
                        skills.refresh/detail/files/fileContent/pendingDiff、
-                       import.inspect、
+                       import.inspect/pickFolder/pickZip、
                        proposal.create/preview/discard/publish、
                        history.diff/versions/annotate/recordCurrent
   worker.ts            trusted-worker 入口：注册请求处理器，返回纯 JSON（清空 undefined 字段）
@@ -161,7 +163,8 @@ src/
     relationNotes.ts   关系来源说明（纯函数，面板也可复用）
     pathSafety.ts      目录名/相对路径安全规则与导入目录名规范化（共享给新建/共享/导入）
     zip.ts             无依赖 ZIP 读取（stored/deflate、CRC 校验、拒绝穿越/绝对路径/符号链接/加密/ZIP64、zip bomb 大小与条目上限）
-    importing.ts       导入来源加载与校验（本地目录/zip）、风险检查、目标冲突检查、import.inspect 预览、快照清单编解码
+    importing.ts       导入来源自动识别与加载校验（本地目录/zip）、风险检查、目标冲突检查、import.inspect 预览、快照清单编解码
+    fileDialog.ts      原生 Windows 文件夹/ZIP 文件选择框（PowerShell -STA WinForms 对话框、编码传参防注入、超时/取消/错误、可注入 spawn 单测）
     fsops.ts           文件系统操作：整树还原 applyTreeToDisk、编辑发布、导入发布、停用/启用移动、删除/恢复回收站、共享、新建、回退
   panel.check.ts       `orca plugin check` 三个固定夹具场景（普通、禁用目录+旧停用文件+软链接、待发布编辑提案）
   *.test.ts(x)         单元测试与面板交互测试
@@ -210,7 +213,7 @@ npx -y -p typescript@5.6.3 tsc -p .
 orca plugin inspect . --json
 ```
 
-测试覆盖（当前共 63 个用例）：
+测试覆盖（当前共 71 个用例）：
 
 - `core/risk.test.ts`：frontmatter/空内容/破坏性命令阻断、提示项、安全命令不误报。
 - `core/diff.test.ts` / `core/text.test.ts`：行级 diff、frontmatter 解析与序列化、技能名 token。
@@ -224,8 +227,9 @@ orca plugin inspect . --json
   - 停用/启用提案：整目录移入 `skills-disabled` 再移回、版本记录 `disable`/`enable`、旧 `SKILL.md.disabled` 兼容启用、禁用目录/生效目录冲突处理；
   - 新建/共享/删除/恢复提案：预览（文件级新增、内容预览、风险阻止）、发布与冲突拒绝、删除进 `.trash` 并记录 `delete` 版本、恢复记录 `restore` 版本；
   - **大数据响应大小**：320 个资源文件 + 320KB 二进制（base64 > 262144 字节）+ 超一页 SKILL.md + 50 个文件大改动的外部版本与回退提案；逐页验证 `skills.refresh`、`skills.detail`、`skills.files`、`skills.fileContent`、`skills.pendingDiff`、`history.versions`、`history.diff`、`proposal.preview` 等每个响应 `JSON.stringify(...)` UTF-8 字节数均 `< 262144`，`orca.storage` 中不出现 `sp.blob.*`，blob 落盘且 >256KiB 二进制可完整回退恢复。
-- `import.test.ts`（worker，真实临时目录与真实 ZIP 字节）：目录来源导入到指定 bot 的完整流程（`import.inspect` 分页与响应大小、规范化目录名、风险提示、快照后删除来源仍可预览/发布、资源与二进制完整复制、点开头条目未复制、refreshed 技能与 `import` 版本快照、丢弃提案）；ZIP 压缩包来源（唯一顶层目录、deflate/stored 混用、二进制、跳过 `.DS_Store`/`__MACOSX`）；目标已存在同名技能（不同目录名）或同名目录时预览/创建拒绝 `conflict`、提案创建后出现冲突则预览失效且发布拒绝 `conflict` 不覆盖；非法来源（不存在、缺 SKILL.md、缺 name/description、符号链接逃逸、ZIP 路径穿越/绝对路径/符号链接条目/声明超大条目、缺少 SKILL.md 的 ZIP）拒绝；SKILL.md 与文本资源中的破坏性命令风险阻断预览与发布。
-- `panel.test.tsx`：启用/已停用区域与页签、编辑生成提案→懒加载文件级预览→发布确认（风险+差异预览+仅新会话生效）、实时风险阻断、已停用技能查看与一键生成启用提案并发布、停用/删除/回退/新建/共享均生成提案、丢弃提案、风险阻断预览禁用发布、历史版本文件级 diff 与未记录差异检测、关系图交互；**导入技能**：打开导入表单→选择目标 bot 与 ZIP 来源→「预览来源」显示校验/文件数/目标路径/风险通过→「生成导入提案」跳转待发布→发布确认→确认执行；目标冲突与来源校验失败时显示提示且禁用生成；**刷新失败场景**：首次 `skills.refresh` 抛错后显示错误/手动「重试」、收到 `skills.changed` 事件不再自动刷新（不紧循环触发限流）、手动重试成功后恢复加载。
+- `fileDialog.test.ts`（worker，mock spawn，不会弹出真实窗口）：`import.pickFolder` 成功返回所选路径且 PowerShell 参数含 `-STA -NoProfile -EncodedCommand`、`windowsHide`；标题/默认路径以 base64 UTF-8 嵌入脚本，绝不原样拼接（防注入）；取消返回 `{ path: '' }`；`import.pickZip` 使用 `OpenFileDialog` 并过滤 `*.zip`；超时关闭子进程并返回 `timeout` 错误，同时证明并发 picker 请求可并行启动（spawn 不阻塞其他 worker 请求）；非 Windows 返回 `unavailable` 清晰错误；spawn 失败（`error` 事件）与非零退出（含 stderr）返回清晰 `action_failed` 错误；`buildDialogScript` 不插入原始用户文本。
+- `import.test.ts`（worker，真实临时目录与真实 ZIP 字节）：目录来源导入到指定 bot 的完整流程（`import.inspect` 分页与响应大小、规范化目录名、风险提示、快照后删除来源仍可预览/发布、资源与二进制完整复制、点开头条目未复制、refreshed 技能与 `import` 版本快照、丢弃提案）；ZIP 压缩包来源（唯一顶层目录、deflate/stored 混用、二进制、跳过 `.DS_Store`/`__MACOSX`）；**省略 `sourceKind`/`auto` 时按路径自动识别目录与 `.zip`（含大写 `.ZIP`）**，`proposal.create`/发布同样自动识别并记录正确来源类型；其他普通文件与不存在路径返回清晰错误；目标已存在同名技能（不同目录名）或同名目录时预览/创建拒绝 `conflict`、提案创建后出现冲突则预览失效且发布拒绝 `conflict` 不覆盖；非法来源（不存在、缺 SKILL.md、缺 name/description、符号链接逃逸、ZIP 路径穿越/绝对路径/符号链接条目/声明超大条目、缺少 SKILL.md 的 ZIP）拒绝；SKILL.md 与文本资源中的破坏性命令风险阻断预览与发布。
+- `panel.test.tsx`：启用/已停用区域与页签、编辑生成提案→懒加载文件级预览→发布确认（风险+差异预览+仅新会话生效）、实时风险阻断、已停用技能查看与一键生成启用提案并发布、停用/删除/回退/新建/共享均生成提案、丢弃提案、风险阻断预览禁用发布、历史版本文件级 diff 与未记录差异检测、关系图交互；**导入技能（新极简流程）**：选目标 bot（默认跟随当前来源筛选）→ 点「打开文件夹…」模拟 `import.pickFolder` 返回路径 → 自动 `import.inspect` 预览（校验/文件数/目标路径/风险通过）→「导入（生成待发布提案）」→ 跳转待发布 → 发布确认 → 确认执行；确认无「目标位置」「来源类型」字段；取消选择返回空路径不报错、不触发预览；「选择 zip 文件…」走 `import.pickZip` 并自动按 ZIP 预览；切换目标 bot 自动重新预览；目标冲突与来源校验失败时显示提示且禁用导入；系统选择框失败显示内联清晰错误并可通过折叠的「手动输入 / 粘贴路径（备用）」继续预览；**刷新失败场景**：首次 `skills.refresh` 抛错后显示错误/手动「重试」、收到 `skills.changed` 事件不再自动刷新（不紧循环触发限流）、手动重试成功后恢复加载。
 - `orca plugin check`：三个夹具场景（普通、禁用目录+旧停用文件+软链接、待发布编辑提案预览）均无 issues。
 
 > 测试与 `check` 通过 `sp.config` 或环境变量 `SKILL_PANEL_BOTS_DIR` / `SKILL_PANEL_GLOBAL_SKILLS_DIR` / `SKILL_PANEL_BLOB_DIR` 指向临时夹具，不会触碰真实技能目录或真实 blob 目录。
@@ -269,9 +273,12 @@ orca plugin inspect . --json
 9. **回收站位于各技能根目录的 `.trash/`**（生效目录与禁用目录各自有 `.trash`）；扫描忽略所有点开头目录；回收站不会自动清理。
 10. **新建/导入/共享/删除/恢复/停用/启用/回退/编辑全部经提案发布**；其中发布创建/导入/共享/恢复/删除/启停/回退对生效目录或禁用目录的改动只在之后新开的会话生效；对软链接指向的 SKILL.md 发布编辑会写入其目标，同时影响共享同一真实文件的技能。
 11. **导入技能的限制与行为**：
+    - 系统原生选择框目前仅支持 **Windows**（worker 通过 `powershell.exe -STA` 加载 WinForms `FolderBrowserDialog` / `OpenFileDialog`；对话框置顶、位于屏外的小 owner 窗口保证置顶，PowerShell 脚本经 `-EncodedCommand`（UTF-16LE base64）传入、标题/默认路径再以 base64 UTF-8 嵌入，避免参数注入）。默认超时 110 秒（面板请求超时 120 秒），超时/启动失败/非零退出会终止子进程并返回清晰中文错误；非 Windows 返回 `unavailable` 并提示使用折叠的「手动输入 / 粘贴路径（备用）」。选择框通过异步 `spawn` 打开，不阻塞 worker 的其他请求；取消选择返回空路径、不报错。Linux/macOS 如需原生对话框需另行添加平台实现（目前用手动路径兜底）。
+    - 来源类型由 worker 自动识别：路径是目录按本地技能目录处理；路径是 `.zip` 文件（扩展名不区分大小写）按 ZIP 压缩包处理；其他文件或不存在的路径在预览/生成提案时返回清晰错误。仍可显式传 `sourceKind: 'dir' | 'zip'`（旧调用方兼容）或 `'auto'`。
     - 导入目标是**新技能目录**（某个 bot 的 `skills/<目录名>` 或全局 `skills/<目录名>`），已存在同名目录或同 `name`/同目录名技能一律拒绝（`conflict`），不支持覆盖或合并到已有技能；如确需替换，可先停用/删除旧技能再导入。
     - 来源在**生成提案时**被读取并快照到 blob store（含二进制），之后来源目录/压缩包被修改或删除不影响已生成提案的预览与发布；若想导入更新后的来源，重新生成提案即可（同目标会替换待发布提案）。导入清单 blob 与快照内容 blob 一样不自动清理（仅在有新内容时增长）。
     - ZIP 仅支持普通单卷 ZIP（stored/deflate，最大 100MB、最多 2000 条目），不支持加密、分卷、ZIP64 与符号链接条目；解压前后校验声明大小、单文件 ≤25MB、解压总量 ≤50MB、CRC 与 inflate 输出上限，超出即拒绝（防止 zip bomb）。`SKILL.md` 必须在压缩包根目录或唯一顶层目录内。
     - 目录来源跳过所有 `.` 开头文件/目录；符号链接（含 junction）解析后必须仍在来源目录内，否则拒绝；来源中的文件/目录名必须是跨平台安全相对路径（拒绝 Windows 非法字符/保留名、路径穿越、绝对路径）。
     - 导入风险检查除 SKILL.md 外还会扫描 UTF-8 文本资源中的破坏性命令（阻断）与疑似密钥（提示），属于启发式检查；二进制资源不扫描。资源检查可能对文档中引用危险命令的说明误报，可调整 `src/core/risk.ts` 规则。
     - 单个导入提案的完整文件清单存放在 blob store（按哈希寻址），`sp.proposals` 中只保留摘要，因此不会撑爆单个 storage value；预览/发布响应中的文件清单分页加载（`import.inspect` 每页最多 40，`proposal.preview` 复用差异分页上限 40）。
+    - `import.pickFolder` / `import.pickZip` 是 trusted-worker 在宿主机上启动的本地进程调用（不需要额外 capability；与其它 worker 请求一样通过 `orca.panels.handle` 注册，面板以 120 秒超时调用）；测试通过注入 `spawn`/`platform`/`timeoutMs` 覆盖成功、取消、超时、错误路径，测试过程绝不弹出真实对话框。

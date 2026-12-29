@@ -353,6 +353,14 @@ export type TreeSnapshot = {
 
 export type ImportSourceKind = 'dir' | 'zip'
 
+/** Explicit source kind, or `auto` (default) to detect by path (directory vs `.zip` file). */
+export type ImportSourceKindInput = ImportSourceKind | 'auto'
+
+/** Result of a native path picker; `path` is empty when the person cancels. */
+export type PickPathResult = {
+  path: string
+}
+
 export type ProposalKind =
   | 'edit'
   | 'create'
@@ -442,7 +450,7 @@ export type CreateProposalInput =
     }
   | {
       kind: 'import'
-      sourceKind: ImportSourceKind
+      sourceKind?: ImportSourceKindInput
       sourcePath: string
       scope: SkillSource
       botId?: string

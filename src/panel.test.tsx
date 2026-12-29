@@ -363,7 +363,18 @@ function createBackend() {
   const trash: TrashEntry[] = []
   const proposalStore: StoredProposal[] = []
   let proposalCounter = 0
+  const pickResults = { folder: '', zip: '' }
+  const pickErrors: { folder?: unknown; zip?: unknown } = {}
 
+  const detectImportKind = (
+    sourcePath: string,
+    sourceKind?: ImportSourceKind | 'auto'
+  ): ImportSourceKind =>
+    sourceKind === 'dir' || sourceKind === 'zip'
+      ? sourceKind
+      : sourcePath.toLowerCase().endsWith('.zip')
+        ? 'zip'
+        : 'dir'
   const skillName = (id: string) => skillList.find((skill) => skill.id === id)?.name ?? id
 
   const proposalTargetId = (input: CreateProposalInput): string | null => {
@@ -431,6 +442,7 @@ function createBackend() {
       const botLabel = input.botId === 'bot-1' ? '开发主管' : '调研员'
       const where = input.scope === 'global' ? '全局技能目录' : `bot「${botLabel}」`
       const conflict = input.sourcePath.includes('existing')
+      const sourceKind = detectImportKind(input.sourcePath, input.sourceKind)
       const fileChanges: FileChange[] = [
         { path: 'SKILL.md', type: 'added', newHash: 'hash-import-skill', newSize: 120 },
         { path: 'scripts/run.sh', type: 'added', newHash: 'hash-import-script', newSize: 32 }
@@ -441,7 +453,7 @@ function createBackend() {
           description:
             '从压缩包导入整个技能目录（含脚本、参考与二进制资源）；提案生成时已快照来源内容，发布后记录 import 版本，仅对新会话生效。',
           details: [
-            `来源：${input.sourceKind === 'zip' ? 'ZIP 压缩包' : '本地目录'}：${input.sourcePath}`,
+            `来源：${sourceKind === 'zip' ? 'ZIP 压缩包' : '本地目录'}：${input.sourcePath}`,
             `目标目录：C:/fake/bots/${input.botId ?? ''}/skills/${importedName}`,
             '文件：2 个（152 字节；资源 1 个，二进制 0 个）'
           ],
@@ -752,8 +764,18 @@ function createBackend() {
         hasMoreFiles: offset + page.length < all.length
       }
     },
+    'import.pickFolder': (input: { title?: string; defaultPath?: string }) => {
+      calls.push({ name: 'import.pickFolder', input: clone(input) })
+      if (pickErrors.folder !== undefined) throw pickErrors.folder
+      return { path: pickResults.folder }
+    },
+    'import.pickZip': (input: { title?: string; defaultPath?: string }) => {
+      calls.push({ name: 'import.pickZip', input: clone(input) })
+      if (pickErrors.zip !== undefined) throw pickErrors.zip
+      return { path: pickResults.zip }
+    },
     'import.inspect': (input: {
-      sourceKind: ImportSourceKind
+      sourceKind?: ImportSourceKind | 'auto'
       sourcePath: string
       scope: 'global' | 'bot'
       botId?: string
@@ -761,12 +783,13 @@ function createBackend() {
       fileLimit?: number
     }): ImportInspection => {
       calls.push({ name: 'import.inspect', input: clone(input) })
+      const sourceKind = detectImportKind(input.sourcePath, input.sourceKind)
       if (input.sourcePath.includes('missing')) {
         return {
-          sourceKind: input.sourceKind,
+          sourceKind,
           sourcePath: input.sourcePath,
           scope: input.scope,
-          botId: input.botId,
+          ...(input.botId !== undefined ? { botId: input.botId } : {}),
           valid: false,
           errors: [`来源目录不存在：${input.sourcePath}`],
           name: '',
@@ -812,10 +835,10 @@ function createBackend() {
           ? `C:/fake/skills/${name}`
           : `C:/fake/bots/${input.botId ?? ''}/skills/${name}`
       return {
-        sourceKind: input.sourceKind,
+        sourceKind,
         sourcePath: input.sourcePath,
         scope: input.scope,
-        botId: input.botId,
+        ...(input.botId !== undefined ? { botId: input.botId } : {}),
         valid: !conflict,
         errors: [],
         ...(conflict
@@ -967,6 +990,7 @@ function createBackend() {
       }
       if (proposal.kind === 'import') {
         const importedName = proposal.sourcePath.includes('existing') ? 'existing-skill' : 'demo-skill'
+        const sourceKind = detectImportKind(proposal.sourcePath, proposal.sourceKind)
         const skillId =
           proposal.scope === 'global'
             ? `global/${importedName}`
@@ -998,7 +1022,7 @@ function createBackend() {
               activeVersionId: 'v-import',
               activeVersionNumber: 1,
               importSource: {
-                sourceKind: proposal.sourceKind,
+                sourceKind,
                 sourcePath: proposal.sourcePath,
                 name: importedName,
                 description: '来自压缩包的技能',
@@ -1017,7 +1041,7 @@ function createBackend() {
               'v-import',
               'hash-import-skill',
               'import',
-              `从ZIP 压缩包导入：${proposal.sourcePath}`,
+              `从${sourceKind === 'zip' ? 'ZIP 压缩包' : '本地目录'}导入：${proposal.sourcePath}`,
               1_700_001_000_000,
               'tree-import'
             )
@@ -1134,7 +1158,7 @@ function createBackend() {
     }
   }
 
-  return { calls, handlers, skillList }
+  return { calls, handlers, skillList, pickResults, pickErrors }
 }
 
 async function mountPanel() {
@@ -1635,28 +1659,33 @@ test('refresh failure stops auto retries, shows an error with a manual retry but
   assert.deepEqual(view.refusals, [])
   await view.unmount()
 })
-test('import form previews a source, creates an import proposal, and publishes it after confirmation', async () => {
+test('import flow: choose bot, pick folder, preview, create proposal and publish', async () => {
   const { view, backend } = await mountPanel()
 
+  // Default target follows the current filter; with no bot filter it is the first bot.
   await view.press({ text: '导入技能' })
   await view.settled()
-  assert.ok(view.find({ text: /从本地技能目录或 ZIP 压缩包导入整个技能/ }))
-  await view.select({ label: '目标位置' }, 'bot:bot-2')
-  await view.select({ label: '来源类型' }, 'zip')
-  await view.type({ label: '来源路径' }, 'C:/incoming/demo-skill.zip')
-
-  // Generate is disabled until a valid preview has been requested.
-  let generate = view.findAll({ text: '生成导入提案' })
-  assert.ok(generate.length > 0)
-  assert.equal(generate[0].disabled, true)
-
-  await view.press({ text: '预览来源' })
+  assert.ok(view.find({ text: /步骤：① 选择目标 bot/ }))
+  assert.equal(view.find({ label: '目标位置' }), null)
+  assert.equal(view.find({ label: '来源类型' }), null)
+  assert.equal(view.find({ label: '选择目标 bot' })?.props.value, 'bot:bot-1')
+  await view.select({ label: '来源筛选' }, 'bot:bot-2')
+  // Reopen so the default target reflects the newly filtered bot.
+  await view.press({ text: '收起导入' })
+  await view.press({ text: '导入技能' })
   await view.settled()
+  assert.equal(view.find({ label: '选择目标 bot' })?.props.value, 'bot:bot-2')
+
+  // Folder picker returns a directory; preview runs automatically (zip/dir auto-detected).
+  backend.pickResults.folder = 'C:/incoming/demo-skill'
+  await view.press({ text: '打开文件夹…' })
+  await view.settled()
+  const picks = backend.calls.filter((call) => call.name === 'import.pickFolder')
+  assert.equal(picks.length, 1)
   const inspections = backend.calls.filter((call) => call.name === 'import.inspect')
   assert.equal(inspections.length, 1)
   assert.deepEqual(inspections[0].input, {
-    sourceKind: 'zip',
-    sourcePath: 'C:/incoming/demo-skill.zip',
+    sourcePath: 'C:/incoming/demo-skill',
     scope: 'bot',
     botId: 'bot-2',
     fileOffset: 0,
@@ -1665,21 +1694,21 @@ test('import form previews a source, creates an import proposal, and publishes i
   assert.ok(view.find({ text: /校验通过/ }))
   assert.ok(view.find({ text: /demo-skill/ }))
   assert.ok(view.find({ text: /来自压缩包的技能/ }))
-  assert.ok(view.find({ text: /将写入：C:\/fake\/bots\/bot-2\/skills\/demo-skill/ }))
+  assert.ok(view.find({ text: /目标路径：C:\/fake\/bots\/bot-2\/skills\/demo-skill/ }))
   assert.ok(view.find({ text: /2 个文件/ }))
   assert.ok(view.find({ text: /风险检查通过/ }))
   assert.ok(view.find({ text: /scripts\/run\.sh/ }))
 
-  generate = view.findAll({ text: '生成导入提案' })
-  assert.equal(generate[0].disabled, false)
-  await view.press(generate[0])
+  const importButton = view.find({ text: '导入（生成待发布提案）' })
+  assert.ok(importButton)
+  assert.equal(importButton.disabled, false)
+  await view.press(importButton)
   await view.settled()
   const creates = backend.calls.filter((call) => call.name === 'proposal.create')
   assert.equal(creates.length, 1)
   assert.deepEqual(creates[0].input, {
     kind: 'import',
-    sourceKind: 'zip',
-    sourcePath: 'C:/incoming/demo-skill.zip',
+    sourcePath: 'C:/incoming/demo-skill',
     scope: 'bot',
     botId: 'bot-2'
   })
@@ -1687,7 +1716,6 @@ test('import form previews a source, creates an import proposal, and publishes i
   assert.ok(view.find({ text: /已生成待发布提案（导入技能）/ }))
   assert.ok(view.find({ text: /导入技能：demo-skill（bot「调研员」）/ }))
   assert.ok(view.find({ text: /可发布/ }))
-  assert.equal(view.find({ label: '来源路径' }), null)
 
   await view.press({ text: '发布提案' })
   await view.settled()
@@ -1703,7 +1731,7 @@ test('import form previews a source, creates an import proposal, and publishes i
   // The published skill appears in the list and its detail shows the recorded import source.
   await view.select({ type: 'Tabs' }, 'skills')
   await view.settled()
-  assert.ok(view.find({ text: /从 ZIP 压缩包导入/ }))
+  assert.ok(view.find({ text: /从本地目录导入/ }))
   const importedRow = view
     .findAll({ type: 'ListItem' })
     .find((node) => String(node.props.title ?? '') === 'demo-skill')
@@ -1712,35 +1740,112 @@ test('import form previews a source, creates an import proposal, and publishes i
   await view.settled()
   assert.ok(view.find({ text: /技能详情：demo-skill/ }))
   assert.ok(view.find({ text: /导入来源/ }))
-  assert.ok(view.find({ text: /ZIP 压缩包：C:\/incoming\/demo-skill\.zip/ }))
+  assert.ok(view.find({ text: /本地目录：C:\/incoming\/demo-skill/ }))
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()
 })
 
-test('import preview shows target conflicts and source validation errors without creating a proposal', async () => {
+test('import picker cancel is silent; zip picker auto-detects zip and target changes re-preview', async () => {
   const { view, backend } = await mountPanel()
 
   await view.press({ text: '导入技能' })
   await view.settled()
-  await view.select({ label: '目标位置' }, 'bot:bot-1')
-  await view.type({ label: '来源路径' }, 'C:/incoming/existing-skill')
-  await view.press({ text: '预览来源' })
+  assert.equal(view.find({ label: '选择目标 bot' })?.props.value, 'bot:bot-1')
+
+  // Cancelling the native picker returns an empty path: no error, no request.
+  backend.pickResults.folder = ''
+  await view.press({ text: '打开文件夹…' })
+  await view.settled()
+  assert.equal(backend.calls.filter((call) => call.name === 'import.pickFolder').length, 1)
+  assert.equal(backend.calls.filter((call) => call.name === 'import.inspect').length, 0)
+  assert.equal(view.find({ text: /导入未完成/ }), null)
+  assert.equal(view.find({ text: /校验通过/ }), null)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+
+  // Secondary zip entry uses the zip picker; the path auto-detects as a ZIP archive.
+  backend.pickResults.zip = 'C:/incoming/demo-skill.zip'
+  await view.press({ text: '选择 zip 文件…' })
+  await view.settled()
+  assert.equal(backend.calls.filter((call) => call.name === 'import.pickZip').length, 1)
+  assert.ok(view.find({ text: /ZIP 压缩包/ }))
+  assert.ok(view.find({ text: /校验通过/ }))
+  let inspections = backend.calls.filter((call) => call.name === 'import.inspect')
+  assert.equal(inspections.length, 1)
+  assert.deepEqual(inspections[0].input, {
+    sourcePath: 'C:/incoming/demo-skill.zip',
+    scope: 'bot',
+    botId: 'bot-1',
+    fileOffset: 0,
+    fileLimit: 20
+  })
+
+  // Switching the target automatically re-previews the same path for the new target.
+  await view.select({ label: '选择目标 bot' }, 'global')
+  for (let i = 0; i < 3; i++) await view.settled()
+  inspections = backend.calls.filter((call) => call.name === 'import.inspect')
+  assert.equal(inspections.length, 2)
+  assert.deepEqual(inspections[1].input, {
+    sourcePath: 'C:/incoming/demo-skill.zip',
+    scope: 'global',
+    fileOffset: 0,
+    fileLimit: 20
+  })
+  assert.ok(view.find({ text: /目标路径：C:\/fake\/skills\/demo-skill/ }))
+
+  await view.press({ text: '导入（生成待发布提案）' })
+  await view.settled()
+  const creates = backend.calls.filter((call) => call.name === 'proposal.create')
+  assert.equal(creates.length, 1)
+  assert.deepEqual(creates[0].input, {
+    kind: 'import',
+    sourcePath: 'C:/incoming/demo-skill.zip',
+    scope: 'global'
+  })
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('import shows conflicts and validation errors; picker failure falls back to manual path', async () => {
+  const { view, backend } = await mountPanel()
+
+  await view.press({ text: '导入技能' })
+  await view.settled()
+  await view.select({ label: '选择目标 bot' }, 'bot:bot-1')
+  backend.pickResults.folder = 'C:/incoming/existing-skill'
+  await view.press({ text: '打开文件夹…' })
   await view.settled()
 
   assert.ok(view.find({ text: /目标冲突（已拒绝，不会覆盖）/ }))
   assert.ok(view.find({ text: /已存在同名技能「existing-skill」/ }))
   assert.ok(view.find({ text: /不可导入/ }))
-  const blockedGenerate = view.findAll({ text: '生成导入提案' })
-  assert.equal(blockedGenerate[0].disabled, true)
+  const blockedImport = view.find({ text: '导入（生成待发布提案）' })
+  assert.ok(blockedImport)
+  assert.equal(blockedImport.disabled, true)
 
-  // Invalid source: shows source validation errors instead of a preview.
-  await view.type({ label: '来源路径' }, 'C:/incoming/missing-dir', { replace: true })
+  // Picker failure surfaces a clear inline error and leaves the manual fallback available.
+  backend.pickErrors.folder = hostError('unavailable', '系统文件夹选择框目前仅支持 Windows')
+  await view.press({ text: '打开文件夹…' })
+  await view.settled()
+  assert.ok(view.find({ text: /打开系统文件夹选择框失败/ }))
+  assert.ok(view.find({ text: /手动输入 \/ 粘贴路径（备用）/ }))
+
+  // Manual fallback (collapsed by default): type an invalid path and preview it.
+  await view.toggle({ type: 'Collapsible', text: /手动输入 \/ 粘贴路径（备用）/ })
+  await view.settled()
+  const pathInput = view.find({ label: '本地技能目录或 .zip 路径' })
+  assert.ok(pathInput)
+  await view.type({ label: '本地技能目录或 .zip 路径' }, 'C:/incoming/missing-dir', { replace: true })
   assert.equal(view.find({ text: /校验通过/ }), null)
-  await view.press({ text: '预览来源' })
+  await view.press({ text: '预览路径' })
   await view.settled()
   assert.ok(view.find({ text: /来源校验未通过/ }))
   assert.ok(view.find({ text: /来源目录不存在/ }))
+  const failedImport = view.find({ text: '导入（生成待发布提案）' })
+  assert.ok(failedImport)
+  assert.equal(failedImport.disabled, true)
   assert.equal(backend.calls.filter((call) => call.name === 'proposal.create').length, 0)
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])

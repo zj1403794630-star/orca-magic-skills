@@ -233,9 +233,6 @@ export async function createProposal(
           : undefined
     }
   } else if (input.kind === 'import') {
-    if (input.sourceKind !== 'dir' && input.sourceKind !== 'zip') {
-      throw new SkillPanelError('invalid_params', '来源类型只能是本地目录（dir）或 ZIP 压缩包（zip）。')
-    }
     const source = loadImportSource(input.sourceKind, input.sourcePath)
     const target = resolveImportTarget(config, input.scope, input.botId)
     const scan = scanSkills(config)
@@ -250,7 +247,7 @@ export async function createProposal(
       createdAt: now,
       note,
       kind: 'import',
-      sourceKind: input.sourceKind,
+      sourceKind: source.sourceKind,
       sourcePath: source.sourcePath,
       scope: input.scope,
       botId: input.scope === 'bot' ? target.botId : undefined,

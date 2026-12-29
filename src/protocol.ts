@@ -7,8 +7,9 @@ import type {
   DiffResponse,
   FileContentChunk,
   ImportInspection,
-  ImportSourceKind,
+  ImportSourceKindInput,
   PendingDiffPage,
+  PickPathResult,
   ProposalKind,
   ProposalPreviewPage,
   RefreshResult,
@@ -45,7 +46,7 @@ declare module 'orca' {
     /** Validates a local skill dir / zip and returns a bounded import preview (nothing is stored). */
     'import.inspect': {
       input: {
-        sourceKind: ImportSourceKind
+        sourceKind?: ImportSourceKindInput
         sourcePath: string
         scope: SkillSource
         botId?: string
@@ -53,6 +54,16 @@ declare module 'orca' {
         fileLimit?: number
       }
       output: ImportInspection
+    }
+    /** Opens the OS folder picker on the host (Windows native dialog); `path` is '' on cancel. */
+    'import.pickFolder': {
+      input: { title?: string; defaultPath?: string }
+      output: PickPathResult
+    }
+    /** Opens the OS file picker for a `.zip` archive; `path` is '' on cancel. */
+    'import.pickZip': {
+      input: { title?: string; defaultPath?: string }
+      output: PickPathResult
     }
     /** Stores a pending proposal in plugin storage (nothing on disk changes until published). */
     'proposal.create': { input: CreateProposalInput; output: { id: string } }

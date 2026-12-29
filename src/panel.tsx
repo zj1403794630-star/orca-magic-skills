@@ -51,7 +51,6 @@ import type {
   ProposalListItem,
   ProposalPreviewPage,
   ImportInspection,
-  ImportSourceKind,
   RefreshResult,
   Relation,
   RelationType,
@@ -122,12 +121,16 @@ function emptyCreateForm(): CreateForm {
 }
 const createFormAtom = atom<CreateForm>('sp.createForm', emptyCreateForm())
 const importOpenAtom = atom('sp.importOpen', false)
-function emptyImportForm(): ImportForm {
-  return { scope: 'global', botId: '', sourceKind: 'dir', sourcePath: '' }
+function emptyImportForm(scope: SkillSource = 'global', botId = ''): ImportForm {
+  return { scope, botId, sourcePath: '' }
 }
 const importFormAtom = atom<ImportForm>('sp.importForm', emptyImportForm())
 const importInspectAtom = atom<{ key: string; inspection: ImportInspection } | null>(null)
 const importInspectingAtom = atom(false)
+const importPickingAtom = atom(false)
+const importErrorAtom = atom<string | null>(null)
+/** Monotonic token so stale preview responses never overwrite a newer selection. */
+let importInspectSeq = 0
 
 const historySkillIdAtom = atom<string | null>(null)
 const historyDetailAtom = atom<SkillDetail | null>(null)
@@ -170,7 +173,6 @@ type CreateForm = {
 type ImportForm = {
   scope: SkillSource
   botId: string
-  sourceKind: ImportSourceKind
   sourcePath: string
 }
 
@@ -771,34 +773,80 @@ async function createProposalAction(
 }
 
 function importFormKey(form: ImportForm): string {
-  return `${form.scope}|${form.botId}|${form.sourceKind}|${form.sourcePath.trim()}`
+  return `${form.scope}|${form.botId}|${form.sourcePath.trim()}`
 }
 
-async function inspectImportPreview(append = false): Promise<void> {
-  const form = read(importFormAtom)
+function defaultImportTarget(state: RefreshResult): { scope: SkillSource; botId: string } {
+  const filter = read(skillFilterAtom)
+  if (filter.startsWith('bot:')) {
+    const botId = filter.slice(4)
+    if (state.bots.some((bot) => bot.id === botId)) return { scope: 'bot', botId }
+  } else if (filter === 'global') {
+    return { scope: 'global', botId: '' }
+  }
+  if (state.bots.length > 0) return { scope: 'bot', botId: state.bots[0].id }
+  return { scope: 'global', botId: '' }
+}
+
+function closeImportForm(): void {
+  importInspectSeq++
+  set(importOpenAtom, false)
+  set(importInspectAtom, null)
+  set(importErrorAtom, null)
+}
+
+function clearImportSelection(): void {
+  importInspectSeq++
+  set(importInspectAtom, null)
+  set(importErrorAtom, null)
+  update(importFormAtom, (previous) => ({ ...previous, sourcePath: '' }))
+}
+
+function changeImportTarget(value: string): void {
+  const previous = read(importFormAtom)
+  const next: ImportForm =
+    value === 'global'
+      ? { ...previous, scope: 'global', botId: '' }
+      : { ...previous, scope: 'bot', botId: value.slice(4) }
+  importInspectSeq++
+  set(importErrorAtom, null)
+  set(importInspectAtom, null)
+  set(importFormAtom, next)
+  if (next.sourcePath.trim() !== '') void inspectImportPreview(false, next)
+}
+
+function changeImportPath(value: string): void {
+  importInspectSeq++
+  set(importErrorAtom, null)
+  set(importInspectAtom, null)
+  update(importFormAtom, (previous) => ({ ...previous, sourcePath: value }))
+}
+
+async function inspectImportPreview(append = false, formOverride?: ImportForm): Promise<void> {
+  const form = formOverride ?? read(importFormAtom)
   if (form.sourcePath.trim() === '') {
-    set(errorAtom, '请填写本地技能目录或 ZIP 压缩包的路径。')
+    set(importErrorAtom, '请先选择技能文件夹或填写本地技能目录 / .zip 路径。')
     return
   }
   if (form.scope === 'bot' && form.botId === '') {
-    set(errorAtom, '请选择要导入到的目标 bot（或选择全局）。')
+    set(importErrorAtom, '请选择要导入到的目标 bot（或选择全局）。')
     return
   }
   const key = importFormKey(form)
+  const token = ++importInspectSeq
   const current = read(importInspectAtom)
   const canAppend = append && current !== null && current.key === key && current.inspection.valid
   set(importInspectingAtom, true)
-  set(errorAtom, null)
+  set(importErrorAtom, null)
   try {
     const result = await plugin.request('import.inspect', {
-      sourceKind: form.sourceKind,
       sourcePath: form.sourcePath.trim(),
       scope: form.scope,
       ...(form.scope === 'bot' ? { botId: form.botId } : {}),
       fileOffset: canAppend ? current.inspection.files.length : 0,
       fileLimit: 20
     })
-    if (importFormKey(read(importFormAtom)) !== key) return
+    if (token !== importInspectSeq) return
     if (canAppend && current) {
       set(importInspectAtom, {
         key,
@@ -812,42 +860,76 @@ async function inspectImportPreview(append = false): Promise<void> {
       set(importInspectAtom, { key, inspection: result })
     }
   } catch (error) {
-    set(errorAtom, `预览导入来源失败：${describeError(error)}`)
+    set(importErrorAtom, `预览导入来源失败：${describeError(error)}`)
   } finally {
     set(importInspectingAtom, false)
+  }
+}
+
+async function pickImportPath(kind: 'folder' | 'zip'): Promise<void> {
+  if (read(importPickingAtom)) return
+  importInspectSeq++
+  set(importErrorAtom, null)
+  set(importPickingAtom, true)
+  try {
+    const result =
+      kind === 'folder'
+        ? await plugin.request(
+            'import.pickFolder',
+            { title: '选择要导入的技能文件夹' },
+            { timeoutMs: 120_000 }
+          )
+        : await plugin.request(
+            'import.pickZip',
+            { title: '选择要导入的 ZIP 压缩包' },
+            { timeoutMs: 120_000 }
+          )
+    const picked = result.path.trim()
+    if (picked === '') return
+    const nextForm: ImportForm = { ...read(importFormAtom), sourcePath: picked }
+    set(importFormAtom, nextForm)
+    set(importInspectAtom, null)
+    await inspectImportPreview(false, nextForm)
+  } catch (error) {
+    const label = kind === 'folder' ? '文件夹选择框' : 'ZIP 文件选择框'
+    set(
+      importErrorAtom,
+      `打开系统${label}失败：${describeError(error)}。可展开下方「手动输入 / 粘贴路径（备用）」直接填写本地路径。`
+    )
+  } finally {
+    set(importPickingAtom, false)
   }
 }
 
 async function submitImportProposal(): Promise<void> {
   const form = read(importFormAtom)
   if (form.sourcePath.trim() === '') {
-    set(errorAtom, '请填写本地技能目录或 ZIP 压缩包的路径。')
+    set(importErrorAtom, '请先选择技能文件夹或填写本地技能目录 / .zip 路径。')
     return
   }
   if (form.scope === 'bot' && form.botId === '') {
-    set(errorAtom, '请选择要导入到的目标 bot（或选择全局）。')
+    set(importErrorAtom, '请选择要导入到的目标 bot（或选择全局）。')
     return
   }
   const current = read(importInspectAtom)
   const inspection = current && current.key === importFormKey(form) ? current.inspection : null
   if (!inspection) {
-    set(errorAtom, '请先点击「预览来源」检查技能内容、风险与目标冲突。')
+    set(importErrorAtom, '请等待预览完成，或点击「重新预览」检查技能内容、风险与目标冲突。')
     return
   }
   if (!inspection.valid) {
     set(
-      errorAtom,
+      importErrorAtom,
       inspection.errors[0] ??
         inspection.conflictReason ??
         (inspection.blocking ? '来源未通过风险检查，不能生成导入提案。' : '来源当前不可导入。')
     )
     return
   }
-  set(errorAtom, null)
+  set(importErrorAtom, null)
   const ok = await createProposalAction(
     {
       kind: 'import',
-      sourceKind: form.sourceKind,
       sourcePath: form.sourcePath.trim(),
       scope: form.scope,
       ...(form.scope === 'bot' ? { botId: form.botId } : {})
@@ -858,6 +940,7 @@ async function submitImportProposal(): Promise<void> {
     set(importOpenAtom, false)
     set(importFormAtom, emptyImportForm())
     set(importInspectAtom, null)
+    set(importErrorAtom, null)
   }
 }
 
@@ -1711,8 +1794,21 @@ function renderSkillsTab(state: RefreshResult): OrcaNode {
             variant="outline"
             icon={importOpen ? 'collapse' : 'download'}
             onPress={() => {
-              set(importOpenAtom, !importOpen)
+              const nextOpen = !importOpen
+              set(importOpenAtom, nextOpen)
               set(confirmAtom, null)
+              importInspectSeq++
+              if (nextOpen) {
+                const target = defaultImportTarget(state)
+                set(importFormAtom, emptyImportForm(target.scope, target.botId))
+                set(importInspectAtom, null)
+                set(importInspectingAtom, false)
+                set(importPickingAtom, false)
+                set(importErrorAtom, null)
+              } else {
+                set(importInspectAtom, null)
+                set(importErrorAtom, null)
+              }
             }}
           >
             {importOpen ? '收起导入' : '导入技能'}
@@ -1984,99 +2080,181 @@ function renderCreateForm(state: RefreshResult): OrcaNode {
 function renderImportForm(state: RefreshResult): OrcaNode {
   const form = read(importFormAtom)
   const inspecting = read(importInspectingAtom)
+  const picking = read(importPickingAtom)
   const busy = read(busyAtom)
+  const importError = read(importErrorAtom)
   const current = read(importInspectAtom)
   const inspection = current && current.key === importFormKey(form) ? current.inspection : null
   const scopeValue = form.scope === 'global' ? 'global' : `bot:${form.botId}`
   const scopeOptions = [
-    { value: 'global', label: '全局技能（~/.qoder-cn/skills）' },
+    { value: 'global', label: '全局（~/.qoder-cn/skills）' },
     ...state.bots.map((bot) => ({ value: `bot:${bot.id}`, label: `Bot：${bot.name}（${bot.id}）` }))
   ]
+  const hasPath = form.sourcePath.trim() !== ''
+  const pickDisabled = picking || inspecting || busy !== null
   return (
     <Card
       title="导入技能"
-      description="从本地技能目录或 ZIP 压缩包导入整个技能（含脚本、参考、资源与二进制）。来源需含带 name/description frontmatter 的 SKILL.md，单个技能最多 500 个资源文件、总大小 50MB。先预览校验，再生成待发布提案；确认发布后才会写入目标目录并记录 import 版本，目标已存在同名技能会拒绝且不会覆盖，发布仅对新会话生效。"
+      description="选择目标 bot，打开文件夹（或选择 zip 文件）即可自动校验并预览；确认后先生成待发布提案，发布前不会改动生效目录，发布只对新会话生效，目标已存在同名技能会拒绝且绝不覆盖。"
     >
       <Stack gap="sm">
+        <Text muted size="xs">
+          步骤：① 选择目标 bot → ② 打开文件夹（或选择 zip）→ ③ 检查预览 → ④ 导入（生成待发布提案）。
+        </Text>
         <Select
-          label="目标位置"
+          label="选择目标 bot"
           value={scopeValue}
           options={scopeOptions}
-          onChange={(value) => {
-            set(importInspectAtom, null)
-            update(importFormAtom, (previous) =>
-              value === 'global'
-                ? { ...previous, scope: 'global' as const }
-                : { ...previous, scope: 'bot' as const, botId: value.slice(4) }
-            )
-          }}
+          disabled={picking}
+          onChange={changeImportTarget}
         />
-        <Select
-          label="来源类型"
-          value={form.sourceKind}
-          options={[
-            { value: 'dir', label: '本地技能目录（目录内直接含 SKILL.md）' },
-            { value: 'zip', label: 'ZIP 压缩包（.zip，SKILL.md 在根目录或唯一顶层目录）' }
-          ]}
-          onChange={(value) => {
-            set(importInspectAtom, null)
-            update(importFormAtom, (previous) => ({
-              ...previous,
-              sourceKind: (value === 'zip' ? 'zip' : 'dir') as ImportSourceKind
-            }))
-          }}
-        />
-        <Input
-          label="来源路径"
-          placeholder="例如 C:/Users/me/my-skill 或 C:/Users/me/my-skill.zip"
-          value={form.sourcePath}
-          onChange={(value) => {
-            set(importInspectAtom, null)
-            update(importFormAtom, (previous) => ({ ...previous, sourcePath: value }))
-          }}
-        />
-        <Row gap="xs" wrap align="center">
-          <Button
-            size="sm"
-            variant="outline"
-            icon="search"
-            disabled={inspecting || busy !== null}
-            onPress={() => void inspectImportPreview(false)}
-          >
-            {inspecting ? '检查中…' : inspection ? '重新预览' : '预览来源'}
-          </Button>
-          <Text muted size="xs">
-            预览会显示技能名称/描述、文件数与大小、风险检查、目标冲突与将写入路径；来源内容会被快照，发布结果与预览一致。
-          </Text>
-        </Row>
-        {inspection ? renderImportInspection(inspection, inspecting) : null}
         <Row gap="xs" wrap align="center">
           <Button
             size="sm"
             variant="outline"
             tone="accent"
-            icon="download"
-            disabled={inspecting || busy !== null || !inspection || !inspection.valid}
-            onPress={() => void submitImportProposal()}
+            icon="folder"
+            disabled={pickDisabled}
+            onPress={() => void pickImportPath('folder')}
           >
-            生成导入提案
+            {picking ? '等待选择…' : '打开文件夹…'}
           </Button>
           <Button
             size="sm"
-            variant="ghost"
-            onPress={() => {
-              set(importOpenAtom, false)
-              set(importInspectAtom, null)
-            }}
+            variant="outline"
+            icon="package"
+            disabled={pickDisabled}
+            onPress={() => void pickImportPath('zip')}
           >
-            取消
+            选择 zip 文件…
           </Button>
-          {inspection && !inspection.valid ? (
-            <Text size="xs" tone="danger">
-              请先解决来源校验、风险或目标冲突问题后再生成提案。
-            </Text>
+          {hasPath ? (
+            <Button
+              size="xs"
+              variant="ghost"
+              icon="close"
+              disabled={picking}
+              onPress={clearImportSelection}
+            >
+              清除路径
+            </Button>
           ) : null}
         </Row>
+        {picking ? (
+          <Row gap="xs" align="center">
+            <Spinner label="等待系统选择框" />
+            <Text size="xs" muted>
+              请在系统弹出的选择框中选择；取消不会产生任何改动。
+            </Text>
+          </Row>
+        ) : null}
+        {hasPath ? (
+          <Box border radius="sm" padding="sm" background="muted">
+            <Stack gap="xs">
+              <Text size="xs">
+                已选来源：{form.sourcePath}
+              </Text>
+              <Text size="xs" muted>
+                来源类型自动识别：{form.sourcePath.toLowerCase().endsWith('.zip') ? 'ZIP 压缩包' : '本地技能目录'}
+                （以 worker 实际校验结果为准）
+              </Text>
+            </Stack>
+          </Box>
+        ) : !picking ? (
+          <Text size="xs" muted>
+            点击「打开文件夹…」选择技能目录（目录根下含 SKILL.md），或点击「选择 zip 文件…」选择压缩包。
+          </Text>
+        ) : null}
+        {inspection ? (
+          renderImportInspection(inspection, inspecting)
+        ) : hasPath && inspecting ? (
+          <Row gap="xs" align="center">
+            <Spinner label="正在检查导入来源" />
+            <Text size="xs" muted>
+              正在校验来源、风险与目标冲突…
+            </Text>
+          </Row>
+        ) : hasPath ? (
+          <Row gap="xs" wrap align="center">
+            <Button
+              size="sm"
+              variant="outline"
+              icon="search"
+              disabled={picking || busy !== null}
+              onPress={() => void inspectImportPreview(false)}
+            >
+              重新预览
+            </Button>
+            <Text size="xs" muted>
+              选择路径后会自动预览；如未出现预览，可点击「重新预览」检查。
+            </Text>
+          </Row>
+        ) : null}
+        {importError ? (
+          <Callout tone="danger" icon="error" title="导入未完成">
+            <Text size="xs">{importError}</Text>
+          </Callout>
+        ) : null}
+        {inspection ? (
+          <Row gap="xs" wrap align="center">
+            <Button
+              size="sm"
+              variant="solid"
+              tone="accent"
+              icon="download"
+              disabled={inspecting || picking || busy !== null || !inspection.valid}
+              onPress={() => void submitImportProposal()}
+            >
+              导入（生成待发布提案）
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              icon="search"
+              disabled={inspecting || picking || busy !== null}
+              onPress={() => void inspectImportPreview(false)}
+            >
+              {inspecting ? '检查中…' : '重新检查'}
+            </Button>
+            <Button size="sm" variant="ghost" onPress={closeImportForm}>
+              取消
+            </Button>
+            {!inspection.valid ? (
+              <Text size="xs" tone="danger">
+                请先解决来源校验、风险或目标冲突问题后再导入。
+              </Text>
+            ) : null}
+          </Row>
+        ) : null}
+        <Collapsible
+          title="手动输入 / 粘贴路径（备用）"
+          description="系统选择框不可用时，可手动填写本地技能目录或 .zip 文件路径"
+        >
+          <Stack gap="xs">
+            <Input
+              label="本地技能目录或 .zip 路径"
+              placeholder="例如 C:/Users/me/my-skill 或 C:/Users/me/my-skill.zip"
+              value={form.sourcePath}
+              disabled={picking}
+              onChange={changeImportPath}
+              onSubmit={() => void inspectImportPreview(false)}
+            />
+            <Row gap="xs" wrap align="center">
+              <Button
+                size="sm"
+                variant="outline"
+                icon="search"
+                disabled={inspecting || picking || busy !== null}
+                onPress={() => void inspectImportPreview(false)}
+              >
+                {inspecting ? '检查中…' : '预览路径'}
+              </Button>
+              <Text size="xs" muted>
+                .zip 路径会自动按 ZIP 压缩包处理，其余按本地技能目录处理。
+              </Text>
+            </Row>
+          </Stack>
+        </Collapsible>
       </Stack>
     </Card>
   )
@@ -2109,7 +2287,7 @@ function renderImportInspection(inspection: ImportInspection, inspecting: boolea
         <Text size="xs" muted>
           {inspection.description || '（无描述）'}
         </Text>
-        <Text size="xs">{`将写入：${inspection.targetPath}（目录名：${inspection.dirName}）`}</Text>
+        <Text size="xs">{`目标路径：${inspection.targetPath}（目录名：${inspection.dirName}）`}</Text>
         <Text size="xs" muted>
           {`${inspection.fileCount} 个文件 · ${inspection.totalBytes} 字节 · 资源 ${inspection.resourceCount} 个 · 二进制 ${inspection.binaryCount} 个`}
         </Text>

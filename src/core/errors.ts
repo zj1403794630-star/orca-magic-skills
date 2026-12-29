@@ -1,4 +1,10 @@
-export type SkillPanelErrorCode = 'not_found' | 'conflict' | 'invalid_params' | 'action_failed'
+export type SkillPanelErrorCode =
+  | 'not_found'
+  | 'conflict'
+  | 'invalid_params'
+  | 'action_failed'
+  | 'timeout'
+  | 'unavailable'
 
 /** Errors whose `code` is a host error code reach the panel with that code. */
 export class SkillPanelError extends Error {
