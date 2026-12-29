@@ -7,6 +7,8 @@ import type {
   DiffResult,
   FileChange,
   FileContentChunk,
+  ImportInspection,
+  ImportSourceKind,
   PendingDiffPage,
   ProposalKind,
   ProposalListItem,
@@ -366,7 +368,7 @@ function createBackend() {
 
   const proposalTargetId = (input: CreateProposalInput): string | null => {
     if (input.kind === 'share') return input.sourceId
-    if (input.kind === 'create' || input.kind === 'restore') return null
+    if (input.kind === 'create' || input.kind === 'import' || input.kind === 'restore') return null
     return input.skillId
   }
 
@@ -422,6 +424,49 @@ function createBackend() {
         fileChanges: [{ path: 'SKILL.md', type: 'added', newHash: 'hash-new', newSize: content.length }],
         skillDiff: null,
         contentPreview: content
+      }
+    }
+    if (input.kind === 'import') {
+      const importedName = input.sourcePath.includes('existing') ? 'existing-skill' : 'demo-skill'
+      const botLabel = input.botId === 'bot-1' ? '开发主管' : '调研员'
+      const where = input.scope === 'global' ? '全局技能目录' : `bot「${botLabel}」`
+      const conflict = input.sourcePath.includes('existing')
+      const fileChanges: FileChange[] = [
+        { path: 'SKILL.md', type: 'added', newHash: 'hash-import-skill', newSize: 120 },
+        { path: 'scripts/run.sh', type: 'added', newHash: 'hash-import-script', newSize: 32 }
+      ]
+      return {
+        summary: {
+          title: `导入技能：${importedName}（${where}）`,
+          description:
+            '从压缩包导入整个技能目录（含脚本、参考与二进制资源）；提案生成时已快照来源内容，发布后记录 import 版本，仅对新会话生效。',
+          details: [
+            `来源：${input.sourceKind === 'zip' ? 'ZIP 压缩包' : '本地目录'}：${input.sourcePath}`,
+            `目标目录：C:/fake/bots/${input.botId ?? ''}/skills/${importedName}`,
+            '文件：2 个（152 字节；资源 1 个，二进制 0 个）'
+          ],
+          issues: conflict
+            ? [
+                {
+                  level: 'error' as const,
+                  code: 'import-test-conflict',
+                  message: '目标位置已存在同名技能，已拒绝导入（不会覆盖）。'
+                }
+              ]
+            : [],
+          blocking: conflict,
+          stale: conflict,
+          ...(conflict
+            ? { staleReason: '目标位置已存在同名技能「existing-skill」，已拒绝导入（不会覆盖）。' }
+            : {}),
+          valid: !conflict,
+          fileStats: { added: 2, modified: 0, removed: 0 },
+          hasFileChanges: true,
+          hasContentPreview: true
+        },
+        fileChanges,
+        skillDiff: null,
+        contentPreview: `---\nname: ${importedName}\ndescription: 来自压缩包的技能\n---\n\n# ${importedName}\n`
       }
     }
     if (input.kind === 'share') {
@@ -707,6 +752,96 @@ function createBackend() {
         hasMoreFiles: offset + page.length < all.length
       }
     },
+    'import.inspect': (input: {
+      sourceKind: ImportSourceKind
+      sourcePath: string
+      scope: 'global' | 'bot'
+      botId?: string
+      fileOffset?: number
+      fileLimit?: number
+    }): ImportInspection => {
+      calls.push({ name: 'import.inspect', input: clone(input) })
+      if (input.sourcePath.includes('missing')) {
+        return {
+          sourceKind: input.sourceKind,
+          sourcePath: input.sourcePath,
+          scope: input.scope,
+          botId: input.botId,
+          valid: false,
+          errors: [`来源目录不存在：${input.sourcePath}`],
+          name: '',
+          description: '',
+          dirName: '',
+          targetPath: '',
+          fileCount: 0,
+          totalBytes: 0,
+          resourceCount: 0,
+          binaryCount: 0,
+          issues: [],
+          blocking: false,
+          files: [],
+          fileOffset: 0,
+          fileLimit: input.fileLimit ?? 20,
+          fileTotal: 0,
+          hasMoreFiles: false
+        }
+      }
+      const conflict = input.sourcePath.includes('existing')
+      const name = conflict ? 'existing-skill' : 'demo-skill'
+      const allFiles = [
+        {
+          path: 'SKILL.md',
+          size: 120,
+          hash: 'hash-import-skill',
+          encoding: 'utf8' as const,
+          binary: false
+        },
+        {
+          path: 'scripts/run.sh',
+          size: 32,
+          hash: 'hash-import-script',
+          encoding: 'utf8' as const,
+          binary: false
+        }
+      ]
+      const offset = Math.max(0, input.fileOffset ?? 0)
+      const limit = Math.max(1, Math.min(40, input.fileLimit ?? 20))
+      const page = allFiles.slice(offset, offset + limit)
+      const targetPath =
+        input.scope === 'global'
+          ? `C:/fake/skills/${name}`
+          : `C:/fake/bots/${input.botId ?? ''}/skills/${name}`
+      return {
+        sourceKind: input.sourceKind,
+        sourcePath: input.sourcePath,
+        scope: input.scope,
+        botId: input.botId,
+        valid: !conflict,
+        errors: [],
+        ...(conflict
+          ? {
+              conflictReason: `目标位置已存在同名技能「${name}」（目录 ${name}），已拒绝导入（不会覆盖）。`
+            }
+          : {}),
+        name,
+        description: conflict ? '已存在的技能' : '来自压缩包的技能',
+        dirName: name,
+        targetPath,
+        fileCount: 2,
+        totalBytes: 152,
+        resourceCount: 1,
+        binaryCount: 0,
+        issues: [],
+        blocking: false,
+        files: clone(page),
+        fileOffset: offset,
+        fileLimit: limit,
+        fileTotal: allFiles.length,
+        hasMoreFiles: offset + page.length < allFiles.length,
+        contentPreview: `---\nname: ${name}\ndescription: 来自压缩包的技能\n---\n\n# ${name}\n`,
+        contentPreviewTruncated: false
+      }
+    },
     'proposal.create': (input: CreateProposalInput) => {
       calls.push({ name: 'proposal.create', input: clone(input) })
       const note = typeof input.note === 'string' ? input.note : ''
@@ -829,6 +964,71 @@ function createBackend() {
       }
       if (proposal.kind === 'rollback') {
         return { id: stored.id, kind: 'rollback', versionId: 'v-rollback', message: '已回退到 v1（整目录还原）' }
+      }
+      if (proposal.kind === 'import') {
+        const importedName = proposal.sourcePath.includes('existing') ? 'existing-skill' : 'demo-skill'
+        const skillId =
+          proposal.scope === 'global'
+            ? `global/${importedName}`
+            : `bot/${proposal.botId}/${importedName}`
+        if (!skillList.some((skill) => skill.id === skillId)) {
+          const botName = proposal.botId === 'bot-1' ? '开发主管' : '调研员'
+          const dirPath =
+            proposal.scope === 'global'
+              ? `C:/fake/skills/${importedName}`
+              : `C:/fake/bots/${proposal.botId}/skills/${importedName}`
+          skillList.push(
+            summary({
+              id: skillId,
+              name: importedName,
+              dirName: importedName,
+              description: '来自压缩包的技能',
+              source: proposal.scope,
+              botId: proposal.scope === 'bot' ? proposal.botId : undefined,
+              botName: proposal.scope === 'bot' ? botName : undefined,
+              dirPath,
+              filePath: `${dirPath}/SKILL.md`,
+              realDirPath: dirPath,
+              hash: 'hash-import-skill',
+              treeHash: 'tree-import',
+              resourceCount: 1,
+              versionCount: 1,
+              latestVersionId: 'v-import',
+              latestVersionAt: 1_700_001_000_000,
+              activeVersionId: 'v-import',
+              activeVersionNumber: 1,
+              importSource: {
+                sourceKind: proposal.sourceKind,
+                sourcePath: proposal.sourcePath,
+                name: importedName,
+                description: '来自压缩包的技能',
+                fileCount: 2,
+                treeHash: 'tree-import',
+                at: 1_700_001_000_000
+              }
+            })
+          )
+          contents[skillId] = `---\nname: ${importedName}\ndescription: 来自压缩包的技能\n---\n\n# ${importedName}\n`
+          resources[skillId] = [
+            { path: 'scripts/run.sh', size: 32, hash: 'hash-import-script', encoding: 'utf8' }
+          ]
+          versionsById[skillId] = [
+            version(
+              'v-import',
+              'hash-import-skill',
+              'import',
+              `从ZIP 压缩包导入：${proposal.sourcePath}`,
+              1_700_001_000_000,
+              'tree-import'
+            )
+          ]
+        }
+        return {
+          id: stored.id,
+          kind: 'import',
+          versionId: 'v-import',
+          message: `已导入技能 ${importedName}（2 个文件）`
+        }
       }
       if (proposal.kind === 'share') {
         return {
@@ -1431,6 +1631,117 @@ test('refresh failure stops auto retries, shows an error with a manual retry but
   assert.equal(view.find({ text: /操作未完成/ }), null)
   assert.ok(view.find({ text: /7 个技能/ }))
   assert.ok(view.find({ text: /SKILL\.md 内容/ }))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+test('import form previews a source, creates an import proposal, and publishes it after confirmation', async () => {
+  const { view, backend } = await mountPanel()
+
+  await view.press({ text: '导入技能' })
+  await view.settled()
+  assert.ok(view.find({ text: /从本地技能目录或 ZIP 压缩包导入整个技能/ }))
+  await view.select({ label: '目标位置' }, 'bot:bot-2')
+  await view.select({ label: '来源类型' }, 'zip')
+  await view.type({ label: '来源路径' }, 'C:/incoming/demo-skill.zip')
+
+  // Generate is disabled until a valid preview has been requested.
+  let generate = view.findAll({ text: '生成导入提案' })
+  assert.ok(generate.length > 0)
+  assert.equal(generate[0].disabled, true)
+
+  await view.press({ text: '预览来源' })
+  await view.settled()
+  const inspections = backend.calls.filter((call) => call.name === 'import.inspect')
+  assert.equal(inspections.length, 1)
+  assert.deepEqual(inspections[0].input, {
+    sourceKind: 'zip',
+    sourcePath: 'C:/incoming/demo-skill.zip',
+    scope: 'bot',
+    botId: 'bot-2',
+    fileOffset: 0,
+    fileLimit: 20
+  })
+  assert.ok(view.find({ text: /校验通过/ }))
+  assert.ok(view.find({ text: /demo-skill/ }))
+  assert.ok(view.find({ text: /来自压缩包的技能/ }))
+  assert.ok(view.find({ text: /将写入：C:\/fake\/bots\/bot-2\/skills\/demo-skill/ }))
+  assert.ok(view.find({ text: /2 个文件/ }))
+  assert.ok(view.find({ text: /风险检查通过/ }))
+  assert.ok(view.find({ text: /scripts\/run\.sh/ }))
+
+  generate = view.findAll({ text: '生成导入提案' })
+  assert.equal(generate[0].disabled, false)
+  await view.press(generate[0])
+  await view.settled()
+  const creates = backend.calls.filter((call) => call.name === 'proposal.create')
+  assert.equal(creates.length, 1)
+  assert.deepEqual(creates[0].input, {
+    kind: 'import',
+    sourceKind: 'zip',
+    sourcePath: 'C:/incoming/demo-skill.zip',
+    scope: 'bot',
+    botId: 'bot-2'
+  })
+  // Creating an import proposal jumps to the pending tab and lists it there.
+  assert.ok(view.find({ text: /已生成待发布提案（导入技能）/ }))
+  assert.ok(view.find({ text: /导入技能：demo-skill（bot「调研员」）/ }))
+  assert.ok(view.find({ text: /可发布/ }))
+  assert.equal(view.find({ label: '来源路径' }), null)
+
+  await view.press({ text: '发布提案' })
+  await view.settled()
+  assert.ok(view.find({ text: /确认操作/ }))
+  assert.ok(view.find({ text: /发布只对新会话生效/ }))
+  assert.equal(backend.calls.some((call) => call.name === 'proposal.publish'), false)
+  await view.press({ text: '确认执行' })
+  await view.settled()
+  const publishes = backend.calls.filter((call) => call.name === 'proposal.publish')
+  assert.equal(publishes.length, 1)
+  assert.deepEqual(publishes[0].input, { id: 'p-1', note: '' })
+  assert.ok(view.find({ text: /已发布提案：已导入技能 demo-skill（2 个文件）/ }))
+  // The published skill appears in the list and its detail shows the recorded import source.
+  await view.select({ type: 'Tabs' }, 'skills')
+  await view.settled()
+  assert.ok(view.find({ text: /从 ZIP 压缩包导入/ }))
+  const importedRow = view
+    .findAll({ type: 'ListItem' })
+    .find((node) => String(node.props.title ?? '') === 'demo-skill')
+  assert.ok(importedRow)
+  await view.press(importedRow)
+  await view.settled()
+  assert.ok(view.find({ text: /技能详情：demo-skill/ }))
+  assert.ok(view.find({ text: /导入来源/ }))
+  assert.ok(view.find({ text: /ZIP 压缩包：C:\/incoming\/demo-skill\.zip/ }))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('import preview shows target conflicts and source validation errors without creating a proposal', async () => {
+  const { view, backend } = await mountPanel()
+
+  await view.press({ text: '导入技能' })
+  await view.settled()
+  await view.select({ label: '目标位置' }, 'bot:bot-1')
+  await view.type({ label: '来源路径' }, 'C:/incoming/existing-skill')
+  await view.press({ text: '预览来源' })
+  await view.settled()
+
+  assert.ok(view.find({ text: /目标冲突（已拒绝，不会覆盖）/ }))
+  assert.ok(view.find({ text: /已存在同名技能「existing-skill」/ }))
+  assert.ok(view.find({ text: /不可导入/ }))
+  const blockedGenerate = view.findAll({ text: '生成导入提案' })
+  assert.equal(blockedGenerate[0].disabled, true)
+
+  // Invalid source: shows source validation errors instead of a preview.
+  await view.type({ label: '来源路径' }, 'C:/incoming/missing-dir', { replace: true })
+  assert.equal(view.find({ text: /校验通过/ }), null)
+  await view.press({ text: '预览来源' })
+  await view.settled()
+  assert.ok(view.find({ text: /来源校验未通过/ }))
+  assert.ok(view.find({ text: /来源目录不存在/ }))
+  assert.equal(backend.calls.filter((call) => call.name === 'proposal.create').length, 0)
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()

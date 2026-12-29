@@ -12,10 +12,18 @@ import type {
   ProposalPreviewPage,
   ProposalPreviewSummary,
   RiskIssue,
-  RootConfig
+  RootConfig,
+  TreeFile
 } from '../types'
-import { storeBlobsForFiles } from './blobs'
-import { SkillPanelError } from './errors'
+import { loadBlobsForFiles, storeBlobsForFiles } from './blobs'
+import { errorMessage, SkillPanelError } from './errors'
+import {
+  encodeImportManifest,
+  findImportTargetConflict,
+  loadImportSource,
+  parseImportManifest,
+  resolveImportTarget
+} from './importing'
 import {
   buildFileChangePage,
   buildSkillDiff,
@@ -29,6 +37,7 @@ import {
   enableSkill,
   loadTrash,
   publishEditForSkill,
+  publishImportSkill,
   resolveSkill,
   restoreTrash,
   rollbackSkill,
@@ -63,6 +72,7 @@ export const PROPOSALS_STORAGE_KEY = 'sp.proposals'
 const PROPOSAL_KINDS: ProposalKind[] = [
   'edit',
   'create',
+  'import',
   'share',
   'disable',
   'enable',
@@ -141,6 +151,8 @@ function proposalDedupeKey(proposal: Proposal): string {
       return `edit:${proposal.skillId}`
     case 'create':
       return `create:${proposal.scope}:${proposal.botId ?? ''}:${proposal.dirName}`
+    case 'import':
+      return `import:${proposal.scope}:${proposal.botId ?? ''}:${proposal.dirName}`
     case 'share':
       return `share:${proposal.sourceId}:${proposal.targetBotId}:${proposal.mode}`
     case 'disable':
@@ -220,6 +232,40 @@ export async function createProposal(
           ? normalizeNewlines(input.content)
           : undefined
     }
+  } else if (input.kind === 'import') {
+    if (input.sourceKind !== 'dir' && input.sourceKind !== 'zip') {
+      throw new SkillPanelError('invalid_params', '来源类型只能是本地目录（dir）或 ZIP 压缩包（zip）。')
+    }
+    const source = loadImportSource(input.sourceKind, input.sourcePath)
+    const target = resolveImportTarget(config, input.scope, input.botId)
+    const scan = scanSkills(config)
+    const conflict = findImportTargetConflict(scan, target, source.dirName, source.name)
+    if (conflict) throw new SkillPanelError('conflict', conflict)
+    await storeBlobsForFiles(store.blobs, source.files, source.contents)
+    const { manifest, filesHash } = encodeImportManifest(source.files)
+    await store.blobs.put(filesHash, { encoding: 'utf8', data: manifest })
+    const skillFile = source.files.find((file) => file.path === 'SKILL.md')
+    proposal = {
+      id,
+      createdAt: now,
+      note,
+      kind: 'import',
+      sourceKind: input.sourceKind,
+      sourcePath: source.sourcePath,
+      scope: input.scope,
+      botId: input.scope === 'bot' ? target.botId : undefined,
+      dirName: source.dirName,
+      name: source.name,
+      description: source.description,
+      filesHash,
+      skillHash: skillFile ? skillFile.hash : '',
+      treeHash: source.treeHash,
+      fileCount: source.fileCount,
+      resourceCount: source.resourceCount,
+      binaryCount: source.binaryCount,
+      totalBytes: source.totalBytes,
+      issues: source.issues
+    }
   } else if (input.kind === 'share') {
     const source = resolveSkill(config, input.sourceId)
     const targetBot = listBots(config).find((bot) => bot.id === input.targetBotId)
@@ -277,8 +323,8 @@ export async function createProposal(
   const existingIndex = list.findIndex((item) => proposalDedupeKey(item) === key)
   if (existingIndex >= 0) {
     const existing = list[existingIndex]
-    // Edit / create proposals replace the previous pending one; other kinds reuse it.
-    if (proposal.kind === 'edit' || proposal.kind === 'create') {
+    // Edit / create / import proposals replace the previous pending one; other kinds reuse it.
+    if (proposal.kind === 'edit' || proposal.kind === 'create' || proposal.kind === 'import') {
       const updated: Proposal = { ...proposal, id: existing.id, createdAt: now }
       const next = [...list]
       next[existingIndex] = updated
@@ -380,6 +426,20 @@ function singleSkillAddedPage(
     fileLimit: limit,
     hasMoreFiles: false
   }
+}
+
+async function loadImportProposalFiles(
+  store: StoreLike,
+  proposal: Extract<Proposal, { kind: 'import' }>
+): Promise<TreeFile[]> {
+  const blob = await store.blobs.get(proposal.filesHash)
+  if (!blob || blob.encoding !== 'utf8') {
+    throw new SkillPanelError(
+      'not_found',
+      '导入提案的源文件快照清单已缺失，请丢弃后重新生成导入提案。'
+    )
+  }
+  return parseImportManifest(blob.data)
 }
 
 async function buildPreviewContext(
@@ -496,6 +556,76 @@ async function buildPreviewContext(
       contentPreview: truncateString(content, PREVIEW_CONTENT_CAP),
       contentPreviewTruncated: truncated,
       filePage: async (offset, limit) => singleSkillAddedPage({ hash, size }, offset, limit),
+      skillDiff: async () => null
+    }
+  }
+
+  if (proposal.kind === 'import') {
+    const sourceLabel = proposal.sourceKind === 'zip' ? 'ZIP 压缩包' : '本地目录'
+    const botName = scan.bots.find((bot) => bot.id === proposal.botId)?.name ?? proposal.botId ?? ''
+    const where = proposal.scope === 'global' ? '全局技能目录' : `bot「${botName}」`
+    const title = `导入技能：${proposal.name}（${where}）`
+    let targetPath = ''
+    let staleReason: string | undefined
+    try {
+      const target = resolveImportTarget(config, proposal.scope, proposal.botId)
+      targetPath = path.join(target.root, proposal.dirName)
+      const conflict = findImportTargetConflict(scan, target, proposal.dirName, proposal.name)
+      if (conflict) staleReason = conflict
+    } catch (error) {
+      staleReason = errorMessage(error)
+    }
+    let files: TreeFile[] | null = null
+    try {
+      files = await loadImportProposalFiles(store, proposal)
+    } catch (error) {
+      staleReason = staleReason ?? errorMessage(error)
+    }
+    const skillBlob = proposal.skillHash ? await store.blobs.get(proposal.skillHash) : null
+    const skillText = skillBlob && skillBlob.encoding === 'utf8' ? skillBlob.data : null
+    if (!staleReason && skillText === null) {
+      staleReason = '导入快照缺少 SKILL.md 内容，请丢弃后重新生成。'
+    }
+    const issues = Array.isArray(proposal.issues) ? proposal.issues : []
+    const blocking = blockingIssues(issues).length > 0
+    const truncated = Boolean(skillText && skillText.length > PREVIEW_CONTENT_CAP)
+    const manifestFiles = files
+    return {
+      summary: summarize({
+        title,
+        description: `从${sourceLabel}导入整个技能目录（含脚本、参考与二进制资源）；提案生成时已快照来源内容，发布后记录 import 版本，仅对新会话生效。`,
+        details: [
+          `来源（${sourceLabel}）：${proposal.sourcePath}`,
+          `目标目录：${targetPath || '（无效）'}`,
+          `文件：${proposal.fileCount} 个（${proposal.totalBytes} 字节；资源 ${proposal.resourceCount} 个，二进制 ${proposal.binaryCount} 个）`,
+          `技能：${proposal.name} — ${proposal.description || '（无描述）'}`
+        ],
+        issues,
+        blocking,
+        stale: Boolean(staleReason),
+        staleReason,
+        valid: !staleReason && !blocking,
+        fileStats: { added: proposal.fileCount, modified: 0, removed: 0 },
+        hasFileChanges: proposal.fileCount > 0,
+        hasContentPreview: skillText !== null
+      }),
+      ...(skillText !== null
+        ? {
+            contentPreview: truncateString(skillText, PREVIEW_CONTENT_CAP),
+            contentPreviewTruncated: truncated
+          }
+        : {}),
+      filePage: async (offset, limit) =>
+        manifestFiles
+          ? buildFileChangePage({
+              fromFiles: [],
+              toFiles: manifestFiles,
+              blobs: store.blobs,
+              offset,
+              limit,
+              omitSkillDiff: true
+            })
+          : emptyPage(offset, limit),
       skillDiff: async () => null
     }
   }
@@ -863,7 +993,7 @@ export function proposalSkillCounts(proposals: ProposalListItem[]): Map<string, 
   for (const proposal of proposals) {
     let skillId: string | null = null
     if (proposal.kind === 'share') skillId = proposal.sourceId
-    else if (proposal.kind !== 'create') skillId = proposal.skillId
+    else if (proposal.kind !== 'create' && proposal.kind !== 'import') skillId = proposal.skillId
     if (!skillId) continue
     counts.set(skillId, (counts.get(skillId) ?? 0) + 1)
   }
@@ -942,6 +1072,28 @@ export async function publishProposal(
     )
     versionId = result.version.id
     message = `已新建技能 ${result.skillId}`
+  } else if (proposal.kind === 'import') {
+    const files = await loadImportProposalFiles(store, proposal)
+    const contents = await loadBlobsForFiles(store.blobs, files)
+    const result = await publishImportSkill(
+      config,
+      store,
+      {
+        scope: proposal.scope,
+        botId: proposal.botId,
+        dirName: proposal.dirName,
+        name: proposal.name,
+        description: proposal.description,
+        files,
+        contents,
+        sourceKind: proposal.sourceKind,
+        sourcePath: proposal.sourcePath,
+        note
+      },
+      now
+    )
+    versionId = result.version.id
+    message = `已导入技能 ${result.skillId}（${result.fileCount} 个文件）`
   } else if (proposal.kind === 'share') {
     const source = resolveSkill(config, proposal.sourceId)
     const errors = blockingIssues(analyzeSkillContent(source.content, { dirName: source.dirName }))

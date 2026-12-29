@@ -13,7 +13,14 @@ import {
   type FileChangePageResult
 } from './core/diffPage'
 import { errorMessage, SkillPanelError } from './core/errors'
-import { loadTrash, readProvenance, recordSkillVersion, snapshotOf } from './core/fsops'
+import {
+  loadTrash,
+  readImportRecord,
+  readProvenance,
+  recordSkillVersion,
+  snapshotOf
+} from './core/fsops'
+import { inspectImportSource } from './core/importing'
 import {
   annotateVersion,
   findActiveVersionId,
@@ -110,7 +117,8 @@ function toSummary(
   skill: ScannedSkill,
   versions: StoredVersion[],
   provenance: Provenance | undefined,
-  pendingProposalCount: number
+  pendingProposalCount: number,
+  importSource?: SkillSummary['importSource']
 ): SkillSummary {
   const latest = versions[versions.length - 1]
   const activeVersionId = findActiveVersionId(versions, skill.treeHash)
@@ -145,7 +153,8 @@ function toSummary(
     activeVersionId: activeVersionId ?? undefined,
     activeVersionNumber: activeIndex >= 0 ? activeIndex + 1 : undefined,
     pendingProposalCount,
-    provenance
+    provenance,
+    importSource
   }
 }
 
@@ -178,7 +187,10 @@ async function buildRefresh(
   for (const skill of scan.skills) {
     const versions = await loadStoredVersions(store, skill.id)
     const provenance = await readProvenance(store, skill.id)
-    skills.push(toSummary(skill, versions, provenance, pendingCounts.get(skill.id) ?? 0))
+    const importSource = await readImportRecord(store, skill.id)
+    skills.push(
+      toSummary(skill, versions, provenance, pendingCounts.get(skill.id) ?? 0, importSource)
+    )
   }
 
   return {
@@ -204,6 +216,7 @@ async function buildDetail(config: RootConfig, store: Store, id: string): Promis
   }
   const versions = await loadStoredVersions(store, skill.id)
   const provenance = await readProvenance(store, skill.id)
+  const importSource = await readImportRecord(store, skill.id)
   const rawProposals = await loadProposals(store)
   const pendingProposalCount = rawProposals.filter(
     (proposal) => proposalTargetId(proposal) === skill.id
@@ -218,7 +231,7 @@ async function buildDetail(config: RootConfig, store: Store, id: string): Promis
   const pendingResourcesChanged = Boolean(latest && latest.hash === skill.hash && pendingChange)
   const resources = skill.resources.slice(0, DETAIL_RESOURCE_LIMIT)
   return {
-    summary: toSummary(skill, versions, provenance, pendingProposalCount),
+    summary: toSummary(skill, versions, provenance, pendingProposalCount, importSource),
     resources,
     resourceTotal: skill.resources.length,
     hasMoreResources: skill.resources.length > resources.length,
@@ -454,6 +467,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         hasMoreFiles: page.hasMoreFiles
       }
     })
+  )
+
+  orca.panels.handle('import.inspect', async (input) =>
+    guard(async () => inspectImportSource(await config(), input ?? {}))
   )
 
   orca.panels.handle('proposal.create', async (input) =>

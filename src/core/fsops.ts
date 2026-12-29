@@ -2,15 +2,23 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import type {
   BlobData,
+  ImportRecord,
+  ImportSourceKind,
   Provenance,
   RootConfig,
   ShareMode,
   StoredDraft,
+  TreeFile,
   TreeSnapshot,
   TrashEntry
 } from '../types'
 import { blobToBytes, blobToText } from './blobCodec'
 import { SkillPanelError } from './errors'
+import {
+  analyzeImportFiles,
+  findImportTargetConflict,
+  resolveImportTarget
+} from './importing'
 import {
   appendVersion,
   commitPublish,
@@ -22,6 +30,7 @@ import {
   type StoredVersion,
   type StoreLike
 } from './history'
+import { isSafeRelativeSkillPath, validateDirName } from './pathSafety'
 import { analyzeSkillContent, blockingIssues } from './risk'
 import {
   DISABLED_SKILL_FILE,
@@ -40,50 +49,9 @@ import { diffTreeFiles } from './tree'
 
 export const TRASH_STORAGE_KEY = 'sp.trash'
 export const PROVENANCE_PREFIX = 'sp.provenance.'
+export const IMPORT_RECORD_PREFIX = 'sp.import.'
 
-const DIR_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
-const RESERVED_WINDOWS_NAMES = new Set([
-  'con',
-  'prn',
-  'aux',
-  'nul',
-  'com1',
-  'com2',
-  'com3',
-  'com4',
-  'com5',
-  'com6',
-  'com7',
-  'com8',
-  'com9',
-  'lpt1',
-  'lpt2',
-  'lpt3',
-  'lpt4',
-  'lpt5',
-  'lpt6',
-  'lpt7',
-  'lpt8',
-  'lpt9'
-])
-
-export function validateDirName(input: string): string {
-  const dirName = input.trim()
-  if (!DIR_NAME_PATTERN.test(dirName)) {
-    throw new SkillPanelError(
-      'invalid_params',
-      '技能目录名只能包含字母、数字、点、下划线和连字符，以字母或数字开头，最长 64 个字符。'
-    )
-  }
-  if (dirName.endsWith('.')) {
-    throw new SkillPanelError('invalid_params', '技能目录名不能以点结尾。')
-  }
-  const stem = dirName.split('.')[0].toLowerCase()
-  if (RESERVED_WINDOWS_NAMES.has(stem)) {
-    throw new SkillPanelError('invalid_params', `「${dirName}」是 Windows 保留名称，请换一个目录名。`)
-  }
-  return dirName
-}
+export { validateDirName } from './pathSafety'
 
 function normalizeForCompare(target: string): string {
   const resolved = path.resolve(target)
@@ -154,6 +122,32 @@ function isProvenance(value: unknown): value is Provenance {
 export async function readProvenance(store: StoreLike, skillId: string): Promise<Provenance | undefined> {
   const raw = await store.get(provenanceKey(skillId))
   return isProvenance(raw) ? raw : undefined
+}
+
+function importRecordKey(skillId: string): string {
+  return `${IMPORT_RECORD_PREFIX}${encodeURIComponent(skillId)}`
+}
+
+function isImportRecord(value: unknown): value is ImportRecord {
+  if (typeof value !== 'object' || value === null) return false
+  const record = value as Record<string, unknown>
+  return (
+    (record.sourceKind === 'dir' || record.sourceKind === 'zip') &&
+    typeof record.sourcePath === 'string' &&
+    typeof record.name === 'string' &&
+    typeof record.description === 'string' &&
+    typeof record.fileCount === 'number' &&
+    typeof record.treeHash === 'string' &&
+    typeof record.at === 'number'
+  )
+}
+
+export async function readImportRecord(
+  store: StoreLike,
+  skillId: string
+): Promise<ImportRecord | undefined> {
+  const raw = await store.get(importRecordKey(skillId))
+  return isImportRecord(raw) ? raw : undefined
 }
 
 export async function loadTrash(store: StoreLike): Promise<TrashEntry[]> {
@@ -825,6 +819,113 @@ export async function shareSkill(
     at: now
   })
   return { targetSkillId, targetPath: dest, provenance, version }
+}
+
+export type PublishImportInput = {
+  scope: 'global' | 'bot'
+  botId?: string
+  dirName: string
+  name: string
+  description: string
+  files: TreeFile[]
+  contents: Record<string, BlobData>
+  sourceKind: ImportSourceKind
+  sourcePath: string
+  note: string
+}
+
+/**
+ * Publishes an import proposal: re-validates the target (never overwrites an existing dir or
+ * same-named skill), writes the snapshot files (resources and binaries included) into the
+ * target skills directory and records the whole-tree snapshot as an `import` version.
+ */
+export async function publishImportSkill(
+  config: RootConfig,
+  store: StoreLike,
+  input: PublishImportInput,
+  now: number
+): Promise<{ skillId: string; targetPath: string; version: StoredVersion; fileCount: number }> {
+  const dirName = validateDirName(input.dirName)
+  const target = resolveImportTarget(config, input.scope, input.botId)
+  const root = target.root
+  const dest = path.join(root, dirName)
+  assertInside(root, dest, '导入目标目录')
+  if (lstatSafe(dest)) {
+    throw new SkillPanelError(
+      'conflict',
+      `目标位置已存在同名目录：${dest}，已拒绝导入（不会覆盖）。`
+    )
+  }
+  const scan = scanSkills(config)
+  const conflict = findImportTargetConflict(scan, target, dirName, input.name)
+  if (conflict) throw new SkillPanelError('conflict', conflict)
+  const analyzed = analyzeImportFiles(input.files, input.contents, dirName)
+  if (analyzed.blocking) {
+    const messages = analyzed.issues
+      .filter((issue) => issue.level === 'error')
+      .map((issue) => issue.message)
+      .join('；')
+    throw new SkillPanelError('invalid_params', `导入内容未通过风险检查：${messages}`)
+  }
+
+  try {
+    fs.mkdirSync(root, { recursive: true })
+    fs.mkdirSync(dest)
+  } catch (error) {
+    throw new SkillPanelError(
+      'action_failed',
+      `创建导入目标目录失败：${error instanceof Error ? error.message : String(error)}`
+    )
+  }
+  try {
+    for (const file of input.files) {
+      if (!isSafeRelativeSkillPath(file.path)) {
+        throw new SkillPanelError('invalid_params', `导入文件路径不安全，已拒绝：${file.path}`)
+      }
+      const blob = input.contents[file.hash]
+      if (!blob) {
+        throw new SkillPanelError('not_found', `缺少导入快照文件内容：${file.path}`)
+      }
+      const fileDest = path.join(dest, ...file.path.split('/'))
+      assertInside(dest, fileDest, '导入目标文件')
+      ensureDirectoryInside(dest, path.dirname(fileDest))
+      const existing = lstatSafe(fileDest)
+      if (existing && existing.isDirectory()) fs.rmSync(fileDest, { recursive: true, force: true })
+      const data = blob.encoding === 'utf8' ? blob.data : blobToBytes(blob)
+      writeFileAtomic(fileDest, data)
+    }
+  } catch (error) {
+    try {
+      fs.rmSync(dest, { recursive: true, force: true })
+    } catch {
+      // Ignore cleanup failure; the original error is what matters.
+    }
+    if (error instanceof SkillPanelError) throw error
+    throw new SkillPanelError(
+      'action_failed',
+      `写入导入文件失败：${error instanceof Error ? error.message : String(error)}`
+    )
+  }
+
+  const skillId = makeSkillId(input.scope, target.botId, dirName)
+  const sourceLabel = input.sourceKind === 'zip' ? 'ZIP 压缩包' : '本地目录'
+  const version = await appendVersion(store, skillId, {
+    files: input.files,
+    contents: input.contents,
+    origin: 'import',
+    note: (input.note ?? '').trim() || `从${sourceLabel}导入：${input.sourcePath}`,
+    at: now
+  })
+  await store.set(importRecordKey(skillId), {
+    sourceKind: input.sourceKind,
+    sourcePath: input.sourcePath,
+    name: input.name,
+    description: input.description,
+    fileCount: input.files.length,
+    treeHash: version.treeHash,
+    at: now
+  })
+  return { skillId, targetPath: dest, version, fileCount: input.files.length }
 }
 
 export type RollbackInput = {

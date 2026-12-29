@@ -24,6 +24,17 @@ export const PREVIEW_CONTENT_CAP = 12_000
 export const MAX_SUMMARY_STRING = 400
 export const MAX_DETAIL_LINES = 8
 
+/** Import limits: aligned with whole-tree snapshots (scanner caps resource files at 500). */
+export const IMPORT_MAX_FILES = 501
+export const IMPORT_MAX_RESOURCES = 500
+export const IMPORT_MAX_FILE_BYTES = 25 * 1024 * 1024
+export const IMPORT_MAX_TOTAL_BYTES = 50 * 1024 * 1024
+export const IMPORT_MAX_ZIP_BYTES = 100 * 1024 * 1024
+export const IMPORT_MAX_ZIP_ENTRIES = 2_000
+export const IMPORT_MAX_ISSUES = 20
+export const IMPORT_FILES_PAGE_DEFAULT = 20
+export const IMPORT_FILES_PAGE_MAX = 40
+
 export function clampInt(value: unknown, min: number, max: number, fallback: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
   return Math.min(max, Math.max(min, Math.floor(value)))

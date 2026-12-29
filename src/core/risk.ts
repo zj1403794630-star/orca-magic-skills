@@ -127,3 +127,29 @@ export function analyzeSkillContent(content: string, context?: { dirName?: strin
 export function blockingIssues(issues: RiskIssue[]): RiskIssue[] {
   return issues.filter((issue) => issue.level === 'error')
 }
+
+const RESOURCE_RISK_SCAN_CAP = 200_000
+
+/** Heuristic checks for imported text resources (scripts, references, ...). */
+export function analyzeResourceContent(filePath: string, content: string): RiskIssue[] {
+  const issues: RiskIssue[] = []
+  if (content === '') return issues
+  const sample = content.length > RESOURCE_RISK_SCAN_CAP ? content.slice(0, RESOURCE_RISK_SCAN_CAP) : content
+  for (const rule of DESTRUCTIVE_RULES) {
+    if (rule.pattern.test(sample)) {
+      issues.push({
+        level: 'error',
+        code: `resource-${rule.code}`,
+        message: `资源文件 ${filePath}：${rule.message}`
+      })
+    }
+  }
+  if (SECRET_PATTERN.test(sample)) {
+    issues.push({
+      level: 'warning',
+      code: 'resource-possible-secret',
+      message: `资源文件 ${filePath} 可能包含私钥或 API Key，请确认来源可信。`
+    })
+  }
+  return issues
+}

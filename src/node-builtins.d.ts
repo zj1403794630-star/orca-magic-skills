@@ -45,6 +45,7 @@ declare module 'node:path' {
   export function resolve(...parts: string[]): string
   export function dirname(p: string): string
   export function basename(p: string, ext?: string): string
+  export function extname(p: string): string
   export function relative(from: string, to: string): string
   export function isAbsolute(p: string): boolean
 }
@@ -60,6 +61,14 @@ declare module 'node:crypto' {
 declare module 'node:os' {
   export function homedir(): string
   export function tmpdir(): string
+}
+
+declare module 'node:zlib' {
+  export function inflateRawSync(
+    buffer: Uint8Array,
+    options?: { maxOutputLength?: number }
+  ): Uint8Array
+  export function deflateRawSync(buffer: Uint8Array): Uint8Array
 }
 
 declare const process: {

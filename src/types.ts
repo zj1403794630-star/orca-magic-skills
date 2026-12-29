@@ -44,6 +44,17 @@ export type Provenance = {
   sourceHash: string
 }
 
+/** Source info recorded for a skill published through the import flow. */
+export type ImportRecord = {
+  sourceKind: ImportSourceKind
+  sourcePath: string
+  name: string
+  description: string
+  fileCount: number
+  treeHash: string
+  at: number
+}
+
 export type VersionOrigin =
   | 'baseline'
   | 'edit'
@@ -150,6 +161,7 @@ export type SkillSummary = {
   /** 1-based index of the active version in chronological order, when matched. */
   activeVersionNumber?: number
   provenance?: Provenance
+  importSource?: ImportRecord
 }
 
 export type DiffResult = {
@@ -339,9 +351,12 @@ export type TreeSnapshot = {
   contents: Record<string, BlobData>
 }
 
+export type ImportSourceKind = 'dir' | 'zip'
+
 export type ProposalKind =
   | 'edit'
   | 'create'
+  | 'import'
   | 'share'
   | 'disable'
   | 'enable'
@@ -377,6 +392,24 @@ export type Proposal =
       content?: string
     })
   | (ProposalBase & {
+      kind: 'import'
+      sourceKind: ImportSourceKind
+      sourcePath: string
+      scope: SkillSource
+      botId?: string
+      dirName: string
+      name: string
+      description: string
+      filesHash: string
+      skillHash: string
+      treeHash: string
+      fileCount: number
+      resourceCount: number
+      binaryCount: number
+      totalBytes: number
+      issues: RiskIssue[]
+    })
+  | (ProposalBase & {
       kind: 'share'
       sourceId: string
       targetBotId: string
@@ -407,6 +440,14 @@ export type CreateProposalInput =
       content?: string
       note?: string
     }
+  | {
+      kind: 'import'
+      sourceKind: ImportSourceKind
+      sourcePath: string
+      scope: SkillSource
+      botId?: string
+      note?: string
+    }
   | { kind: 'share'; sourceId: string; targetBotId: string; mode: ShareMode; note?: string }
   | { kind: 'disable'; skillId: string; note?: string }
   | { kind: 'enable'; skillId: string; note?: string }
@@ -430,6 +471,45 @@ export type ProposalPreviewSummary = {
 
 /** Lightweight row returned in `skills.refresh`; heavy previews are loaded lazily. */
 export type ProposalListItem = Proposal & { preview: ProposalPreviewSummary }
+
+/** One file in an import source preview. */
+export type ImportFileSummary = {
+  path: string
+  size: number
+  hash: string
+  encoding: FileEncoding
+  binary: boolean
+}
+
+/** Result of `import.inspect`: validates and previews a local dir / zip before creating a proposal. */
+export type ImportInspection = {
+  sourceKind: ImportSourceKind
+  sourcePath: string
+  scope: SkillSource
+  botId?: string
+  valid: boolean
+  /** Source-level rejection messages (invalid SKILL.md, traversal, limits, ...). */
+  errors: string[]
+  /** Target conflict (existing dir or same-named skill) — import is refused, never overwrites. */
+  conflictReason?: string
+  name: string
+  description: string
+  dirName: string
+  targetPath: string
+  fileCount: number
+  totalBytes: number
+  resourceCount: number
+  binaryCount: number
+  issues: RiskIssue[]
+  blocking: boolean
+  files: ImportFileSummary[]
+  fileOffset: number
+  fileLimit: number
+  fileTotal: number
+  hasMoreFiles: boolean
+  contentPreview?: string
+  contentPreviewTruncated?: boolean
+}
 
 /** Paged proposal preview returned by `proposal.preview`. */
 export type ProposalPreviewPage = ProposalPreviewSummary & {

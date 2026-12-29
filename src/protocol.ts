@@ -6,12 +6,15 @@ import type {
   DiffRequest,
   DiffResponse,
   FileContentChunk,
+  ImportInspection,
+  ImportSourceKind,
   PendingDiffPage,
   ProposalKind,
   ProposalPreviewPage,
   RefreshResult,
   ResourcePage,
   SkillDetail,
+  SkillSource,
   VersionPage,
   VersionSummary
 } from './types'
@@ -38,6 +41,18 @@ declare module 'orca' {
     'skills.pendingDiff': {
       input: { id: string; fileOffset?: number; fileLimit?: number }
       output: PendingDiffPage
+    }
+    /** Validates a local skill dir / zip and returns a bounded import preview (nothing is stored). */
+    'import.inspect': {
+      input: {
+        sourceKind: ImportSourceKind
+        sourcePath: string
+        scope: SkillSource
+        botId?: string
+        fileOffset?: number
+        fileLimit?: number
+      }
+      output: ImportInspection
     }
     /** Stores a pending proposal in plugin storage (nothing on disk changes until published). */
     'proposal.create': { input: CreateProposalInput; output: { id: string } }

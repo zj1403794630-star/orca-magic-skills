@@ -50,6 +50,8 @@ import type {
   ProposalKind,
   ProposalListItem,
   ProposalPreviewPage,
+  ImportInspection,
+  ImportSourceKind,
   RefreshResult,
   Relation,
   RelationType,
@@ -119,6 +121,13 @@ function emptyCreateForm(): CreateForm {
   return { scope: 'global', botId: '', dirName: '', name: '', description: '', content: '' }
 }
 const createFormAtom = atom<CreateForm>('sp.createForm', emptyCreateForm())
+const importOpenAtom = atom('sp.importOpen', false)
+function emptyImportForm(): ImportForm {
+  return { scope: 'global', botId: '', sourceKind: 'dir', sourcePath: '' }
+}
+const importFormAtom = atom<ImportForm>('sp.importForm', emptyImportForm())
+const importInspectAtom = atom<{ key: string; inspection: ImportInspection } | null>(null)
+const importInspectingAtom = atom(false)
 
 const historySkillIdAtom = atom<string | null>(null)
 const historyDetailAtom = atom<SkillDetail | null>(null)
@@ -158,6 +167,13 @@ type CreateForm = {
   content: string
 }
 
+type ImportForm = {
+  scope: SkillSource
+  botId: string
+  sourceKind: ImportSourceKind
+  sourcePath: string
+}
+
 type ConfirmAction =
   | { kind: 'publishProposal'; proposalId: string; label: string }
   | { kind: 'discardProposal'; proposalId: string; label: string }
@@ -167,6 +183,7 @@ type ConfirmAction =
 const PROPOSAL_CREATE_LABEL: Record<ProposalKind, string> = {
   edit: '生成编辑草稿提案',
   create: '生成新建提案',
+  import: '生成导入提案',
   share: '生成共享提案',
   disable: '生成停用提案',
   enable: '生成启用提案',
@@ -199,6 +216,7 @@ const RELATION_META: Record<
 const KIND_META: Record<ProposalKind, { label: string; tone: Tone; icon: IconName }> = {
   edit: { label: '编辑草稿', tone: 'accent', icon: 'edit' },
   create: { label: '新建技能', tone: 'success', icon: 'add' },
+  import: { label: '导入技能', tone: 'accent', icon: 'download' },
   share: { label: '共享技能', tone: 'accent', icon: 'link' },
   disable: { label: '停用', tone: 'warning', icon: 'pause' },
   enable: { label: '启用', tone: 'success', icon: 'play' },
@@ -214,7 +232,7 @@ const ORIGIN_LABELS: Record<VersionOrigin, string> = {
   rollback: '回退',
   backup: '自动保留',
   create: '新建',
-  import: '共享导入',
+  import: '导入',
   manual: '手动记录',
   publish: '发布生效',
   disable: '停用',
@@ -294,7 +312,7 @@ function relationTone(type: RelationType): Tone {
 
 function proposalTargetId(proposal: ProposalListItem): string | null {
   if (proposal.kind === 'share') return proposal.sourceId
-  if (proposal.kind === 'create') return null
+  if (proposal.kind === 'create' || proposal.kind === 'import') return null
   return proposal.skillId
 }
 
@@ -750,6 +768,97 @@ async function createProposalAction(
   })
   if (ok && options?.switchTab) set(tabAtom, 'proposals')
   return ok
+}
+
+function importFormKey(form: ImportForm): string {
+  return `${form.scope}|${form.botId}|${form.sourceKind}|${form.sourcePath.trim()}`
+}
+
+async function inspectImportPreview(append = false): Promise<void> {
+  const form = read(importFormAtom)
+  if (form.sourcePath.trim() === '') {
+    set(errorAtom, '请填写本地技能目录或 ZIP 压缩包的路径。')
+    return
+  }
+  if (form.scope === 'bot' && form.botId === '') {
+    set(errorAtom, '请选择要导入到的目标 bot（或选择全局）。')
+    return
+  }
+  const key = importFormKey(form)
+  const current = read(importInspectAtom)
+  const canAppend = append && current !== null && current.key === key && current.inspection.valid
+  set(importInspectingAtom, true)
+  set(errorAtom, null)
+  try {
+    const result = await plugin.request('import.inspect', {
+      sourceKind: form.sourceKind,
+      sourcePath: form.sourcePath.trim(),
+      scope: form.scope,
+      ...(form.scope === 'bot' ? { botId: form.botId } : {}),
+      fileOffset: canAppend ? current.inspection.files.length : 0,
+      fileLimit: 20
+    })
+    if (importFormKey(read(importFormAtom)) !== key) return
+    if (canAppend && current) {
+      set(importInspectAtom, {
+        key,
+        inspection: {
+          ...result,
+          files: [...current.inspection.files, ...result.files],
+          fileOffset: current.inspection.fileOffset
+        }
+      })
+    } else {
+      set(importInspectAtom, { key, inspection: result })
+    }
+  } catch (error) {
+    set(errorAtom, `预览导入来源失败：${describeError(error)}`)
+  } finally {
+    set(importInspectingAtom, false)
+  }
+}
+
+async function submitImportProposal(): Promise<void> {
+  const form = read(importFormAtom)
+  if (form.sourcePath.trim() === '') {
+    set(errorAtom, '请填写本地技能目录或 ZIP 压缩包的路径。')
+    return
+  }
+  if (form.scope === 'bot' && form.botId === '') {
+    set(errorAtom, '请选择要导入到的目标 bot（或选择全局）。')
+    return
+  }
+  const current = read(importInspectAtom)
+  const inspection = current && current.key === importFormKey(form) ? current.inspection : null
+  if (!inspection) {
+    set(errorAtom, '请先点击「预览来源」检查技能内容、风险与目标冲突。')
+    return
+  }
+  if (!inspection.valid) {
+    set(
+      errorAtom,
+      inspection.errors[0] ??
+        inspection.conflictReason ??
+        (inspection.blocking ? '来源未通过风险检查，不能生成导入提案。' : '来源当前不可导入。')
+    )
+    return
+  }
+  set(errorAtom, null)
+  const ok = await createProposalAction(
+    {
+      kind: 'import',
+      sourceKind: form.sourceKind,
+      sourcePath: form.sourcePath.trim(),
+      scope: form.scope,
+      ...(form.scope === 'bot' ? { botId: form.botId } : {})
+    },
+    { switchTab: true }
+  )
+  if (ok) {
+    set(importOpenAtom, false)
+    set(importFormAtom, emptyImportForm())
+    set(importInspectAtom, null)
+  }
 }
 
 function skillMatchesFilters(skill: SkillSummary, filter: string, search: string): boolean {
@@ -1521,13 +1630,13 @@ function renderProposalsTab(state: RefreshResult): OrcaNode {
     <Stack gap="md">
       <Callout tone="accent" icon="info" title="待发布提案（草稿）">
         <Text size="xs">
-          所有写操作（编辑、新建、共享、停用/启用、删除、回退、恢复）都先生成待发布提案，只保存在插件存储中，不改动生效目录或技能文件。请检查每个提案的预览、风险检查与文件级差异，点击「发布提案」并二次确认后才会写入生效目录/记录版本；发布前自动快照当前版本，发布只对新会话生效（运行中的旧会话不受影响）。不需要的提案可以丢弃。
+          所有写操作（编辑、新建、导入、共享、停用/启用、删除、回退、恢复）都先生成待发布提案，只保存在插件存储中，不改动生效目录或技能文件。请检查每个提案的预览、风险检查与文件级差异，点击「发布提案」并二次确认后才会写入生效目录/记录版本；发布前自动快照当前版本，发布只对新会话生效（运行中的旧会话不受影响）。不需要的提案可以丢弃。
         </Text>
       </Callout>
       {state.proposals.length === 0 ? (
         <EmptyState
           title="没有待发布提案"
-          description="在「技能」「版本与变更」「共享」或回收站中执行操作会先生成待发布提案，在这里检查差异与风险后发布或丢弃。"
+          description="在「技能」「版本与变更」「共享」或回收站中执行操作（包括新建与导入）会先生成待发布提案，在这里检查差异与风险后发布或丢弃。"
           icon="upload"
         />
       ) : (
@@ -1545,6 +1654,7 @@ function renderSkillsTab(state: RefreshResult): OrcaNode {
   const filter = read(skillFilterAtom)
   const search = read(skillSearchAtom)
   const createOpen = read(createOpenAtom)
+  const importOpen = read(importOpenAtom)
 
   const options = [
     { value: 'all', label: '全部来源' },
@@ -1595,17 +1705,30 @@ function renderSkillsTab(state: RefreshResult): OrcaNode {
           {state.skills.length} 个技能
           {state.warnings.length > 0 ? ` · ${state.warnings.length} 条扫描提示` : ''}
         </Text>
-        <Button
-          size="sm"
-          variant="outline"
-          icon={createOpen ? 'collapse' : 'add'}
-          onPress={() => {
-            set(createOpenAtom, !createOpen)
-            set(confirmAtom, null)
-          }}
-        >
-          {createOpen ? '收起新建' : '新建技能'}
-        </Button>
+        <Row gap="xs" wrap align="center">
+          <Button
+            size="sm"
+            variant="outline"
+            icon={importOpen ? 'collapse' : 'download'}
+            onPress={() => {
+              set(importOpenAtom, !importOpen)
+              set(confirmAtom, null)
+            }}
+          >
+            {importOpen ? '收起导入' : '导入技能'}
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            icon={createOpen ? 'collapse' : 'add'}
+            onPress={() => {
+              set(createOpenAtom, !createOpen)
+              set(confirmAtom, null)
+            }}
+          >
+            {createOpen ? '收起新建' : '新建技能'}
+          </Button>
+        </Row>
       </Row>
 
       {state.warnings.length > 0 ? (
@@ -1624,6 +1747,7 @@ function renderSkillsTab(state: RefreshResult): OrcaNode {
       ) : null}
 
       {createOpen ? renderCreateForm(state) : null}
+      {importOpen ? renderImportForm(state) : null}
 
       {filteredActive.length === 0 ? (
         <EmptyState
@@ -1675,6 +1799,9 @@ function skillListDescription(skill: SkillSummary): string {
   if (skill.isSymlink) parts.push('软链接')
   if (skill.fileIsSymlink) parts.push('SKILL.md 软链接')
   if (skill.provenance) parts.push(skill.provenance.mode === 'symlink' ? '软链接共享' : '复制共享')
+  if (skill.importSource) {
+    parts.push(skill.importSource.sourceKind === 'zip' ? '从 ZIP 压缩包导入' : '从本地目录导入')
+  }
   if (skill.pendingProposalCount > 0) parts.push(`${skill.pendingProposalCount} 个待发布提案`)
   if (skill.changedSinceSnapshot) parts.push('有未快照改动')
   return parts.join(' · ')
@@ -1854,6 +1981,209 @@ function renderCreateForm(state: RefreshResult): OrcaNode {
   )
 }
 
+function renderImportForm(state: RefreshResult): OrcaNode {
+  const form = read(importFormAtom)
+  const inspecting = read(importInspectingAtom)
+  const busy = read(busyAtom)
+  const current = read(importInspectAtom)
+  const inspection = current && current.key === importFormKey(form) ? current.inspection : null
+  const scopeValue = form.scope === 'global' ? 'global' : `bot:${form.botId}`
+  const scopeOptions = [
+    { value: 'global', label: '全局技能（~/.qoder-cn/skills）' },
+    ...state.bots.map((bot) => ({ value: `bot:${bot.id}`, label: `Bot：${bot.name}（${bot.id}）` }))
+  ]
+  return (
+    <Card
+      title="导入技能"
+      description="从本地技能目录或 ZIP 压缩包导入整个技能（含脚本、参考、资源与二进制）。来源需含带 name/description frontmatter 的 SKILL.md，单个技能最多 500 个资源文件、总大小 50MB。先预览校验，再生成待发布提案；确认发布后才会写入目标目录并记录 import 版本，目标已存在同名技能会拒绝且不会覆盖，发布仅对新会话生效。"
+    >
+      <Stack gap="sm">
+        <Select
+          label="目标位置"
+          value={scopeValue}
+          options={scopeOptions}
+          onChange={(value) => {
+            set(importInspectAtom, null)
+            update(importFormAtom, (previous) =>
+              value === 'global'
+                ? { ...previous, scope: 'global' as const }
+                : { ...previous, scope: 'bot' as const, botId: value.slice(4) }
+            )
+          }}
+        />
+        <Select
+          label="来源类型"
+          value={form.sourceKind}
+          options={[
+            { value: 'dir', label: '本地技能目录（目录内直接含 SKILL.md）' },
+            { value: 'zip', label: 'ZIP 压缩包（.zip，SKILL.md 在根目录或唯一顶层目录）' }
+          ]}
+          onChange={(value) => {
+            set(importInspectAtom, null)
+            update(importFormAtom, (previous) => ({
+              ...previous,
+              sourceKind: (value === 'zip' ? 'zip' : 'dir') as ImportSourceKind
+            }))
+          }}
+        />
+        <Input
+          label="来源路径"
+          placeholder="例如 C:/Users/me/my-skill 或 C:/Users/me/my-skill.zip"
+          value={form.sourcePath}
+          onChange={(value) => {
+            set(importInspectAtom, null)
+            update(importFormAtom, (previous) => ({ ...previous, sourcePath: value }))
+          }}
+        />
+        <Row gap="xs" wrap align="center">
+          <Button
+            size="sm"
+            variant="outline"
+            icon="search"
+            disabled={inspecting || busy !== null}
+            onPress={() => void inspectImportPreview(false)}
+          >
+            {inspecting ? '检查中…' : inspection ? '重新预览' : '预览来源'}
+          </Button>
+          <Text muted size="xs">
+            预览会显示技能名称/描述、文件数与大小、风险检查、目标冲突与将写入路径；来源内容会被快照，发布结果与预览一致。
+          </Text>
+        </Row>
+        {inspection ? renderImportInspection(inspection, inspecting) : null}
+        <Row gap="xs" wrap align="center">
+          <Button
+            size="sm"
+            variant="outline"
+            tone="accent"
+            icon="download"
+            disabled={inspecting || busy !== null || !inspection || !inspection.valid}
+            onPress={() => void submitImportProposal()}
+          >
+            生成导入提案
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            onPress={() => {
+              set(importOpenAtom, false)
+              set(importInspectAtom, null)
+            }}
+          >
+            取消
+          </Button>
+          {inspection && !inspection.valid ? (
+            <Text size="xs" tone="danger">
+              请先解决来源校验、风险或目标冲突问题后再生成提案。
+            </Text>
+          ) : null}
+        </Row>
+      </Stack>
+    </Card>
+  )
+}
+
+function renderImportInspection(inspection: ImportInspection, inspecting: boolean): OrcaNode {
+  if (inspection.errors.length > 0) {
+    return (
+      <Stack gap="xs">
+        {inspection.errors.map((message, index) => (
+          <Callout key={`import-error-${index}`} tone="danger" icon="error" title="来源校验未通过">
+            <Text size="xs">{message}</Text>
+          </Callout>
+        ))}
+      </Stack>
+    )
+  }
+  return (
+    <Box border radius="sm" padding="sm" background="muted">
+      <Stack gap="xs">
+        <Row gap="xs" wrap align="center">
+          <Badge tone={inspection.valid ? 'success' : 'danger'}>
+            {inspection.valid ? '校验通过' : '不可导入'}
+          </Badge>
+          <Text size="sm" weight="semibold">
+            {inspection.name}
+          </Text>
+          <Badge tone="neutral">{inspection.sourceKind === 'zip' ? 'ZIP 压缩包' : '本地目录'}</Badge>
+        </Row>
+        <Text size="xs" muted>
+          {inspection.description || '（无描述）'}
+        </Text>
+        <Text size="xs">{`将写入：${inspection.targetPath}（目录名：${inspection.dirName}）`}</Text>
+        <Text size="xs" muted>
+          {`${inspection.fileCount} 个文件 · ${inspection.totalBytes} 字节 · 资源 ${inspection.resourceCount} 个 · 二进制 ${inspection.binaryCount} 个`}
+        </Text>
+        {inspection.conflictReason ? (
+          <Callout tone="danger" icon="error" title="目标冲突（已拒绝，不会覆盖）">
+            <Text size="xs">{inspection.conflictReason}</Text>
+          </Callout>
+        ) : null}
+        <Stack gap="xs">
+          <Text weight="semibold" size="xs">
+            风险检查
+          </Text>
+          {inspection.issues.length === 0 ? (
+            <Text size="xs" tone="success">
+              风险检查通过（frontmatter、非空内容、破坏性命令检查未发现问题）。
+            </Text>
+          ) : (
+            inspection.issues.map((issue, index) => {
+              const blocks = inspection.blocking && issue.level === 'error'
+              return (
+                <Callout
+                  key={`import-issue-${index}`}
+                  tone={blocks ? 'danger' : 'warning'}
+                  icon={blocks ? 'error' : 'warning'}
+                  title={blocks ? '阻止导入' : issue.level === 'error' ? '风险提示' : '提示'}
+                >
+                  <Text size="xs">{issue.message}</Text>
+                </Callout>
+              )
+            })
+          )}
+        </Stack>
+        {inspection.contentPreview !== undefined ? (
+          <Collapsible
+            title={`SKILL.md 内容预览${inspection.contentPreviewTruncated ? '（已截断）' : ''}`}
+          >
+            <CodeView code={inspection.contentPreview} label="SKILL.md" wrap maxHeight="md" />
+          </Collapsible>
+        ) : null}
+        <Stack gap="xs">
+          <Text weight="semibold" size="xs">
+            {`文件清单（已显示 ${inspection.files.length} / ${inspection.fileTotal} 个）`}
+          </Text>
+          {inspection.files.map((file) => (
+            <Row key={`import-file-${file.path}`} gap="xs" wrap align="center">
+              <Text size="xs">{file.path}</Text>
+              <Text size="xs" muted>
+                {file.size} 字节
+              </Text>
+              {file.binary ? <Badge tone="neutral">二进制</Badge> : null}
+            </Row>
+          ))}
+          {inspection.hasMoreFiles ? (
+            <Row gap="xs" wrap align="center">
+              <Button
+                size="xs"
+                icon="download"
+                variant="outline"
+                disabled={inspecting}
+                onPress={() => void inspectImportPreview(true)}
+              >
+                {inspecting ? '加载中…' : '加载更多文件'}
+              </Button>
+              <Text muted size="xs">
+                {`还有 ${inspection.fileTotal - inspection.files.length} 个文件未显示。`}
+              </Text>
+            </Row>
+          ) : null}
+        </Stack>
+      </Stack>
+    </Box>
+  )
+}
+
 function renderSkillDetail(
   state: RefreshResult,
   detail: SkillDetail | null,
@@ -1896,6 +2226,11 @@ function renderSkillDetail(
             {skill.provenance ? (
               <Badge tone="neutral">
                 {skill.provenance.mode === 'symlink' ? '软链接共享' : '复制共享'}
+              </Badge>
+            ) : null}
+            {skill.importSource ? (
+              <Badge tone="accent">
+                {skill.importSource.sourceKind === 'zip' ? '从 ZIP 压缩包导入' : '从本地目录导入'}
               </Badge>
             ) : null}
           </Row>
@@ -1963,6 +2298,16 @@ function renderSkillDetail(
                     value: `${skill.provenance.fromLabel} · ${
                       skill.provenance.mode === 'symlink' ? '软链接' : '复制'
                     } · ${formatTime(skill.provenance.at)}`
+                  }
+                ]
+              : []),
+            ...(skill.importSource
+              ? [
+                  {
+                    label: '导入来源',
+                    value: `${
+                      skill.importSource.sourceKind === 'zip' ? 'ZIP 压缩包' : '本地目录'
+                    }：${skill.importSource.sourcePath} · ${skill.importSource.fileCount} 个文件 · ${formatTime(skill.importSource.at)}`
                   }
                 ]
               : [])

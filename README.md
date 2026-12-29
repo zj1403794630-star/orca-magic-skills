@@ -3,7 +3,8 @@
 Orca 右侧栏插件：扫描并管理 Orca bot 的技能，提供**统一待发布提案（草稿→发布）**、**整目录快照/回退**、**独立禁用目录**、**文件级差异**、跨 bot 共享检测、以及技能之间的关联关系图。面板 UI 全中文。
 
 > 核心机制：
-> - **所有写操作统一走「待发布提案 → 确认发布」**：编辑、新建技能、共享（复制/软链接）、停用/启用、删除、回退、恢复都先只生成一条待发布提案（保存在插件存储，不改动生效目录/技能文件）；每条提案带**文件级差异预览、风险检查与有效性检查**。只有点击「发布提案」并在确认框中再次确认后，才会写入磁盘/移动目录并记录版本；提案可随时丢弃。
+> - **所有写操作统一走「待发布提案 → 确认发布」**：编辑、新建技能、导入技能（本地目录 / ZIP 压缩包）、共享（复制/软链接）、停用/启用、删除、回退、恢复都先只生成一条待发布提案（保存在插件存储，不改动生效目录/技能文件）；每条提案带**文件级差异预览、风险检查与有效性检查**。只有点击「发布提案」并在确认框中再次确认后，才会写入磁盘/移动目录并记录版本；提案可随时丢弃。
+> - **导入技能 = 来源校验/预览 → 快照 → 提案 → 发布**：`import.inspect` 先校验来源（SKILL.md frontmatter、路径安全、文件数/大小限制、风险检查、目标冲突）并返回分页预览；生成导入提案时把来源整棵树（含脚本、资源与二进制）快照到内容寻址 blob store 并固定为提案内容，发布时直接写入目标 bot/`全局` 的 `skills/` 目录并记录 `import` 版本；目标已存在同名技能/目录时拒绝且绝不覆盖。
 > - **版本快照覆盖整个技能目录**：SKILL.md + scripts/、references/、assets/ 等所有子目录与文件（递归，含二进制），内容寻址去重存储；回退时把整个目录还原到该版本状态（新增/修改/删除文件全部处理）。
 > - **发布前自动快照**：任何会改动已有技能目录的发布（编辑、停用/启用、删除、回退）都会先把当前整目录树记录为版本（若尚未快照）；发布只对**之后新开的会话**生效，运行中的旧会话不受影响。
 > - **停用 = 移动整个技能目录到独立禁用目录**：`<技能根目录>-disabled/<目录名>/`（默认 `~/.qoder-cn/skills-disabled/`、`~/.orca/bots/<bot>/skills-disabled/`），不被扫描加载；面板有「已停用技能」区域可查看并一键生成启用提案移回。旧的 `SKILL.md.disabled` 机制继续兼容显示，可通过启用提案恢复。
@@ -35,11 +36,18 @@ Orca 右侧栏插件：扫描并管理 Orca bot 的技能，提供**统一待发
      - **删除（生成提案）**：生成 `delete` 提案；发布后把整个技能目录移入所在根目录的 `.trash/` 回收站（不硬删）。
      - **版本历史**：跳到「版本与变更」页。
    - 新建技能：表单生成 `create` 提案（含生成的 SKILL.md 内容预览、风险检查）；发布后才创建目录与 SKILL.md 并记录初始版本。
-   - 回收站：列出删除到 `.trash` 的目录，可「恢复（生成提案）」，发布后移回原位置并记录恢复版本。
+   - **导入技能**：工具栏「导入技能」打开表单，选择目标（扫描出的某个 bot，或「全局」）、来源类型与来源路径：
+     - 来源支持**本地技能目录**（目录根下直接含 `SKILL.md` 及 scripts/、references/、assets/ 等资源）和 **`.zip` 压缩包**（`SKILL.md` 位于压缩包根目录或唯一顶层目录内，支持 stored/deflate 条目）。
+     - 点击「预览来源」调用 `import.inspect`，显示技能名称/描述、规范化后的目录名与将写入路径、文件数/总大小/资源与二进制数量、风险检查结果、目标冲突提示，以及**分页文件清单**（每页最多 40 个，支持「加载更多文件」）与 SKILL.md 内容预览；响应保持远小于 256KiB。
+     - 校验：来源必须含合法 `SKILL.md`（frontmatter 非空 `name` 与 `description`）；目录名按 frontmatter `name`（回退来源目录/压缩包名）规范化为安全小写目录名（仅 `[a-z0-9._-]`，≤64 字符，规避 Windows 保留名）；限制与快照一致：最多 501 个文件（含 SKILL.md，即最多 500 个资源）、单文件 ≤ 25MB、总大小 ≤ 50MB、ZIP ≤ 100MB 且条目 ≤ 2000；跳过 `.` 开头条目/目录与 `__MACOSX`；目录来源中的符号链接必须解析在来源目录内（逃逸即拒绝），ZIP 中的符号链接/加密/分卷/ZIP64 条目直接拒绝；路径穿越（`..`）、绝对路径、重复路径、Windows 非法文件名字一律拒绝。
+     - 目标冲突：目标目录已存在同名目录，或目标 bot/全局已存在同 `name`（不区分大小写）或同目录名技能时，预览显示冲突且「生成导入提案」禁用；`proposal.create` 与 `publish` 也会再次校验并返回 `conflict`，**绝不静默覆盖**。
+     - 确认预览有效后点击「生成导入提案」：生成 `import` 待发布提案（来源整棵树快照写入 blob store，manifest 以内容寻址保存，提案只带摘要与来源信息），跳转「待发布」页签；发布前不会写入目标目录。可在「待发布」或提案卡片丢弃。
+     - 发布后新技能出现在技能列表与详情：列表/详情标记「从本地目录导入 / 从 ZIP 压缩包导入」，详情「导入来源」记录显示来源类型、来源路径、文件数与导入时间；版本时间线记录 `import` 版本（来源信息写入版本说明）。
+   - 回收站：列出删除到 `.trash/` 的目录，可「恢复（生成提案）」，发布后移回原位置并记录恢复版本。
 
 2. **待发布**（统一提案中心）
    - 列出全部待发布提案；每条卡片显示：
-     - 类型标签（编辑草稿/新建技能/共享技能/停用/启用/删除/回退/恢复）、标题、创建时间、可发布状态；
+     - 类型标签（编辑草稿/新建技能/导入技能/共享技能/停用/启用/删除/回退/恢复）、标题、创建时间、可发布状态；
      - 操作描述、目标路径/来源/禁用目录/回收站等详情；
      - **风险检查**（通过 / 提示 / 阻止发布）；
      - **文件级差异预览**（新增/修改/删除文件、大小、二进制标记、修改文本文件的行级 unified diff；新建/共享附 SKILL.md 内容预览）；
@@ -82,7 +90,8 @@ Orca 右侧栏插件：扫描并管理 Orca bot 的技能，提供**统一待发
 - **阻断错误**
   - 内容为空 / 只有空白；缺少有效 frontmatter（必须以 `---` 开头并以 `---` 结束）或缺少 `name`。
   - 破坏性命令模式：删除根目录/家目录/系统目录/盘符的 `rm -rf`（含 `-r -f` 分开写法）、`mkfs*`、`format 盘符:`、`del /f /s /q 盘符`、`rd /s /q 盘符`、`Remove-Item -Recurse -Force 根路径`、`dd if=/dev/... of=/dev/sdX`、`chmod -R 777 /`、fork 炸弹。
-  - **对哪些提案阻断**：`edit`（创建提案与发布都强制）、`create`（预览/发布强制）、`share`（源 SKILL.md 预览/发布强制）。`disable`/`enable`/`delete`/`rollback`/`restore` 的风险检查结果仅作提示，不阻断（例如用来停用/删除有风险内容的技能，或回退到历史版本）。
+  - **对哪些提案阻断**：`edit`（创建提案与发布都强制）、`create`（预览/发布强制）、`share`（源 SKILL.md 预览/发布强制）、`import`（预览显示并阻断发布会阻断生成按钮/发布）。`disable`/`enable`/`delete`/`rollback`/`restore` 的风险检查结果仅作提示，不阻断（例如用来停用/删除有风险内容的技能，或回退到历史版本）。
+  - **导入的资源文件检查**（`analyzeResourceContent`，仅用于 `import`）：对导入的技能中的 UTF-8 文本资源（脚本、参考文档等，每个文件最多扫描前 200000 字符）同样执行破坏性命令正则（命中为 `resource-*` 阻断错误）与疑似私钥/API Key（`resource-possible-secret` 提示），避免把危险脚本静默带入目标 bot；二进制文件不做文本扫描。
 - **提示（不阻止）**
   - `name` 不是小写字母/数字/连字符；缺少 `description`；frontmatter 之后正文为空；`name` 与目录名不一致；疑似私钥/API Key。
 - 规则列表集中在 `src/core/risk.ts` 的 `DESTRUCTIVE_RULES`，可调整；范围删除（`rm -rf ./dist`、`/tmp/xxx`、`~/project/tmp`）不会误报。
@@ -92,13 +101,14 @@ Orca 右侧栏插件：扫描并管理 Orca bot 的技能，提供**统一待发
 - 存储：全部待发布提案保存在 `sp.proposals`（插件私有存储）；每条提案含 `id`、`kind`、`createdAt`、`note` 与类型载荷：
   - `edit { skillId, baseHash, baseTreeHash, content }`：同技能重复生成会更新已有编辑提案。
   - `create { scope, botId?, dirName, name?, description?, content? }`
+  - `import { sourceKind: 'dir'|'zip', sourcePath, scope, botId?, dirName, name, description, filesHash, skillHash, treeHash, fileCount, resourceCount, binaryCount, totalBytes, issues }`：`filesHash` 指向 blob store 中用 utf8 保存的内容寻址文件清单（`TreeFile[]`）；来源文件内容在生成提案时存入 blob store，因此预览/发布内容固定、与来源后续变化无关；同目标（scope + botId + dirName）重复导入会替换已有 `import` 提案；`issues` 在创建时根据快照计算并随提案保存。
   - `share { sourceId, targetBotId, mode }`
   - `disable { skillId }` / `enable { skillId }` / `delete { skillId }`
   - `rollback { skillId, versionId }`
   - `restore { trashId, skillId }`
 - 预览在每次刷新时按当前磁盘/版本库实时计算：`title`、`description`、`details`、`issues`、`blocking`、`fileChanges`（含行级 diff）、`diff`、`contentPreview?`、`stale/staleReason`、`valid`。因此外部改动、路径冲突、目标已存在、版本已一致等情况会立刻在预览中显示为不可发布。
-- 发布时重新执行实际操作并再次校验（如整树基准、目标不存在、源技能存在、回收站记录存在、版本存在、风险检查），成功后移除提案；失败则提案保留并回报错误（`conflict`/`invalid_params`/`not_found`）。
-- 发布前自动快照：`edit` 在 `commitPublish` 内、`disable`/`enable`/`delete` 在移动前、`rollback` 在 `commitRollback` 内，若当前目录树尚未是最新版本会先追加 `backup` 版本「发布前自动快照当前生效版本」（回退为「回退前自动保留当前版本」）；`create`/`share`/`restore` 目标此前不存在旧树，直接记录 `create`/`import`/`restore` 版本。
+- 发布时重新执行实际操作并再次校验（如整树基准、目标不存在、源技能存在、回收站记录存在、版本存在、风险检查），成功后移除提案；失败则提案保留并回报错误（`conflict`/`invalid_params`/`not_found`）。`import` 发布时重新校验：目标目录/同名技能不存在（否则 `conflict`）、清单路径安全、blob 内容完整、风险检查通过（否则 `invalid_params`），然后写入整棵目录树并记录 `import` 版本（整目录快照，含资源与二进制；版本说明默认写明「从本地目录/ZIP 压缩包导入：<来源路径>」）。
+- 发布前自动快照：`edit` 在 `commitPublish` 内、`disable`/`enable`/`delete` 在移动前、`rollback` 在 `commitRollback` 内，若当前目录树尚未是最新版本会先追加 `backup` 版本「发布前自动快照当前生效版本」（回退为「回退前自动保留当前版本」）；`create`/`share`/`restore` 目标此前不存在旧树，直接记录 `create`/`import`/`restore` 版本。导入同样只写入**此前不存在的新目录**（目标冲突即拒绝），因此不存在旧目标树需要备份；来源整棵树在生成提案时已被快照，发布时按该快照整树落盘并记录为 `import` 版本（即新技能的首个整目录目标快照）。
 
 ## 停用目录与旧机制兼容
 
@@ -122,6 +132,7 @@ Orca 右侧栏插件：扫描并管理 Orca bot 的技能，提供**统一待发
 src/
   protocol.ts          面板 ↔ worker 契约：
                        skills.refresh/detail/files/fileContent/pendingDiff、
+                       import.inspect、
                        proposal.create/preview/discard/publish、
                        history.diff/versions/annotate/recordCurrent
   worker.ts            trusted-worker 入口：注册请求处理器，返回纯 JSON（清空 undefined 字段）
@@ -148,7 +159,10 @@ src/
     sharing.ts         跨 bot 同名共享分组（一致/漂移/软链接）
     relations.ts       四类关系推导、配对索引、邻居查询
     relationNotes.ts   关系来源说明（纯函数，面板也可复用）
-    fsops.ts           文件系统操作：整树还原 applyTreeToDisk、编辑发布、停用/启用移动、删除/恢复回收站、共享、新建、回退
+    pathSafety.ts      目录名/相对路径安全规则与导入目录名规范化（共享给新建/共享/导入）
+    zip.ts             无依赖 ZIP 读取（stored/deflate、CRC 校验、拒绝穿越/绝对路径/符号链接/加密/ZIP64、zip bomb 大小与条目上限）
+    importing.ts       导入来源加载与校验（本地目录/zip）、风险检查、目标冲突检查、import.inspect 预览、快照清单编解码
+    fsops.ts           文件系统操作：整树还原 applyTreeToDisk、编辑发布、导入发布、停用/启用移动、删除/恢复回收站、共享、新建、回退
   panel.check.ts       `orca plugin check` 三个固定夹具场景（普通、禁用目录+旧停用文件+软链接、待发布编辑提案）
   *.test.ts(x)         单元测试与面板交互测试
 ```
@@ -167,7 +181,7 @@ src/
 - 生成/发布时均有校验：编辑草稿校验基准 SKILL.md 哈希与整目录树哈希（外部改动即 `conflict`）；发布再次校验目标/冲突/风险；不覆盖已存在目录/技能/回收站原位置。
 - 发布前自动快照当前整目录（若未记录）；文件写入使用同目录临时文件 + 原子重命名（SKILL.md 为软链接时直接写目标以保留链接）。
 - 删除只移动到 `.trash/`（同卷重命名），不硬删除；可恢复。
-- 路径安全：目录名白名单校验；文件操作前校验路径位于允许的技能根目录（含 `-disabled` 与 bot 目录）或技能目录内；回退/发布的删除仅限技能目录内且不触碰点开头条目。
+- 路径安全：目录名白名单校验（导入目录名自动规范化为安全小写目录名）；文件操作前校验路径位于允许的技能根目录（含 `-disabled` 与 bot 目录）或技能目录内；回退/发布的删除仅限技能目录内且不触碰点开头条目。导入来源额外校验：ZIP 条目拒绝路径穿越（`..`）、绝对路径、点开头条目、符号链接/加密/分卷/ZIP64、非法文件名字与超限大小（zip bomb 防护）；目录来源跳过点开头条目，拒绝解析到来源目录外的符号链接；发布写入时再次校验清单路径与目标不冲突（不覆盖）。
 
 ### 插件存储键（`orca.storage`）
 
@@ -175,8 +189,9 @@ src/
 | --- | --- |
 | `sp.config` | （可选，测试/check/自定义路径用）覆盖 `{ botsDir, globalSkillsDir, blobDir? }` |
 | `sp.versions.<技能id>` | 版本元数据数组（含整棵目录文件清单，不含正文） |
-| `sp.proposals` | 待发布提案数组（编辑/新建/共享/停用/启用/删除/回退/恢复） |
+| `sp.proposals` | 待发布提案数组（编辑/新建/导入/共享/停用/启用/删除/回退/恢复） |
 | `sp.provenance.<技能id>` | 共享来源记录（来源技能、方式、时间、来源哈希） |
+| `sp.import.<技能id>` | 导入来源记录（来源类型、来源路径、文件数、目录树哈希、导入时间） |
 | `sp.trash` | 回收站记录（原路径、备份路径、时间） |
 | `sp.tab` / `sp.contentMode` / `sp.skillFilter` / `sp.skillSearch` / `sp.shareMode` / `sp.graphFilter` / `sp.graphExpanded` / `sp.proposalPreviews` / `sp.proposalPreviewOpen` | 面板 UI 状态 |
 
@@ -195,7 +210,7 @@ npx -y -p typescript@5.6.3 tsc -p .
 orca plugin inspect . --json
 ```
 
-测试覆盖（当前共 54 个用例）：
+测试覆盖（当前共 63 个用例）：
 
 - `core/risk.test.ts`：frontmatter/空内容/破坏性命令阻断、提示项、安全命令不误报。
 - `core/diff.test.ts` / `core/text.test.ts`：行级 diff、frontmatter 解析与序列化、技能名 token。
@@ -209,7 +224,8 @@ orca plugin inspect . --json
   - 停用/启用提案：整目录移入 `skills-disabled` 再移回、版本记录 `disable`/`enable`、旧 `SKILL.md.disabled` 兼容启用、禁用目录/生效目录冲突处理；
   - 新建/共享/删除/恢复提案：预览（文件级新增、内容预览、风险阻止）、发布与冲突拒绝、删除进 `.trash` 并记录 `delete` 版本、恢复记录 `restore` 版本；
   - **大数据响应大小**：320 个资源文件 + 320KB 二进制（base64 > 262144 字节）+ 超一页 SKILL.md + 50 个文件大改动的外部版本与回退提案；逐页验证 `skills.refresh`、`skills.detail`、`skills.files`、`skills.fileContent`、`skills.pendingDiff`、`history.versions`、`history.diff`、`proposal.preview` 等每个响应 `JSON.stringify(...)` UTF-8 字节数均 `< 262144`，`orca.storage` 中不出现 `sp.blob.*`，blob 落盘且 >256KiB 二进制可完整回退恢复。
-- `panel.test.tsx`：启用/已停用区域与页签、编辑生成提案→懒加载文件级预览→发布确认（风险+差异预览+仅新会话生效）、实时风险阻断、已停用技能查看与一键生成启用提案并发布、停用/删除/回退/新建/共享均生成提案、丢弃提案、风险阻断预览禁用发布、历史版本文件级 diff 与未记录差异检测、关系图交互；**刷新失败场景**：首次 `skills.refresh` 抛错后显示错误/手动「重试」、收到 `skills.changed` 事件不再自动刷新（不紧循环触发限流）、手动重试成功后恢复加载。
+- `import.test.ts`（worker，真实临时目录与真实 ZIP 字节）：目录来源导入到指定 bot 的完整流程（`import.inspect` 分页与响应大小、规范化目录名、风险提示、快照后删除来源仍可预览/发布、资源与二进制完整复制、点开头条目未复制、refreshed 技能与 `import` 版本快照、丢弃提案）；ZIP 压缩包来源（唯一顶层目录、deflate/stored 混用、二进制、跳过 `.DS_Store`/`__MACOSX`）；目标已存在同名技能（不同目录名）或同名目录时预览/创建拒绝 `conflict`、提案创建后出现冲突则预览失效且发布拒绝 `conflict` 不覆盖；非法来源（不存在、缺 SKILL.md、缺 name/description、符号链接逃逸、ZIP 路径穿越/绝对路径/符号链接条目/声明超大条目、缺少 SKILL.md 的 ZIP）拒绝；SKILL.md 与文本资源中的破坏性命令风险阻断预览与发布。
+- `panel.test.tsx`：启用/已停用区域与页签、编辑生成提案→懒加载文件级预览→发布确认（风险+差异预览+仅新会话生效）、实时风险阻断、已停用技能查看与一键生成启用提案并发布、停用/删除/回退/新建/共享均生成提案、丢弃提案、风险阻断预览禁用发布、历史版本文件级 diff 与未记录差异检测、关系图交互；**导入技能**：打开导入表单→选择目标 bot 与 ZIP 来源→「预览来源」显示校验/文件数/目标路径/风险通过→「生成导入提案」跳转待发布→发布确认→确认执行；目标冲突与来源校验失败时显示提示且禁用生成；**刷新失败场景**：首次 `skills.refresh` 抛错后显示错误/手动「重试」、收到 `skills.changed` 事件不再自动刷新（不紧循环触发限流）、手动重试成功后恢复加载。
 - `orca plugin check`：三个夹具场景（普通、禁用目录+旧停用文件+软链接、待发布编辑提案预览）均无 issues。
 
 > 测试与 `check` 通过 `sp.config` 或环境变量 `SKILL_PANEL_BOTS_DIR` / `SKILL_PANEL_GLOBAL_SKILLS_DIR` / `SKILL_PANEL_BLOB_DIR` 指向临时夹具，不会触碰真实技能目录或真实 blob 目录。
@@ -251,4 +267,11 @@ orca plugin inspect . --json
 7. **外部改动自动记录**：每次刷新会把检测到的外部整树改动记为 `external` 版本并追加进历史；如果希望外部改动只提示、不自动入库，可调整。
 8. **提及关系为启发式整词匹配**（技能名/目录名长度 ≥ 3、不区分大小写），可能把普通英文词误判为提及；短于 3 个字符的技能名不会产生提及边（老板已认可保持现状；阈值可在 `src/core/relations.ts` 调整）。
 9. **回收站位于各技能根目录的 `.trash/`**（生效目录与禁用目录各自有 `.trash`）；扫描忽略所有点开头目录；回收站不会自动清理。
-10. **新建/共享/删除/恢复/停用/启用/回退/编辑全部经提案发布**；其中发布创建/共享/恢复/删除/启停/回退对生效目录或禁用目录的改动只在之后新开的会话生效；对软链接指向的 SKILL.md 发布编辑会写入其目标，同时影响共享同一真实文件的技能。
+10. **新建/导入/共享/删除/恢复/停用/启用/回退/编辑全部经提案发布**；其中发布创建/导入/共享/恢复/删除/启停/回退对生效目录或禁用目录的改动只在之后新开的会话生效；对软链接指向的 SKILL.md 发布编辑会写入其目标，同时影响共享同一真实文件的技能。
+11. **导入技能的限制与行为**：
+    - 导入目标是**新技能目录**（某个 bot 的 `skills/<目录名>` 或全局 `skills/<目录名>`），已存在同名目录或同 `name`/同目录名技能一律拒绝（`conflict`），不支持覆盖或合并到已有技能；如确需替换，可先停用/删除旧技能再导入。
+    - 来源在**生成提案时**被读取并快照到 blob store（含二进制），之后来源目录/压缩包被修改或删除不影响已生成提案的预览与发布；若想导入更新后的来源，重新生成提案即可（同目标会替换待发布提案）。导入清单 blob 与快照内容 blob 一样不自动清理（仅在有新内容时增长）。
+    - ZIP 仅支持普通单卷 ZIP（stored/deflate，最大 100MB、最多 2000 条目），不支持加密、分卷、ZIP64 与符号链接条目；解压前后校验声明大小、单文件 ≤25MB、解压总量 ≤50MB、CRC 与 inflate 输出上限，超出即拒绝（防止 zip bomb）。`SKILL.md` 必须在压缩包根目录或唯一顶层目录内。
+    - 目录来源跳过所有 `.` 开头文件/目录；符号链接（含 junction）解析后必须仍在来源目录内，否则拒绝；来源中的文件/目录名必须是跨平台安全相对路径（拒绝 Windows 非法字符/保留名、路径穿越、绝对路径）。
+    - 导入风险检查除 SKILL.md 外还会扫描 UTF-8 文本资源中的破坏性命令（阻断）与疑似密钥（提示），属于启发式检查；二进制资源不扫描。资源检查可能对文档中引用危险命令的说明误报，可调整 `src/core/risk.ts` 规则。
+    - 单个导入提案的完整文件清单存放在 blob store（按哈希寻址），`sp.proposals` 中只保留摘要，因此不会撑爆单个 storage value；预览/发布响应中的文件清单分页加载（`import.inspect` 每页最多 40，`proposal.preview` 复用差异分页上限 40）。
