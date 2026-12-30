@@ -1,8 +1,18 @@
 import * as fs from 'node:fs'
+import * as os from 'node:os'
 import * as path from 'node:path'
 import { assert, test } from 'orca/testing'
 import { createTempWorkspace } from '../test-fixtures'
-import { listBots, makeSkillId, parseSkillId, samePath, scanSkills } from './scanner'
+import {
+  defaultRoots,
+  disabledRootFor,
+  listBots,
+  makeSkillId,
+  parseSkillId,
+  samePath,
+  createScanCache,
+  scanSkills
+} from './scanner'
 import { computeTreeHash } from './tree'
 
 test('scans global skills, bot private skills, disabled skills and resources', async () => {
@@ -211,4 +221,128 @@ test('missing roots return an empty scan without throwing', () => {
   })
   assert.deepEqual(scan.skills, [])
   assert.deepEqual(scan.bots, [])
+})
+
+
+test('session marker (.skill-edit.json) is read for active/disabled/legacy skills and never enters snapshots', () => {
+  const ws = createTempWorkspace()
+  try {
+    const dir = ws.addSkill({ scope: 'global' }, 'editing', { name: 'editing' })
+    ws.writeFile(dir, 'scripts/run.sh', 'echo v1\n')
+    const before = scanSkills(ws).skills.find((skill) => skill.id === 'global/editing')!
+    assert.equal(before.sessionMarker.present, false)
+    const treeHashWithoutMarker = before.treeHash
+
+    // Valid marker JSON: read author/note, excluded from resources/files/tree hash.
+    ws.writeFile(dir, '.skill-edit.json', JSON.stringify({ author: 'bot', note: '重写脚本' }))
+    const opened = scanSkills(ws).skills.find((skill) => skill.id === 'global/editing')!
+    assert.equal(opened.sessionMarker.present, true)
+    assert.equal(opened.sessionMarker.author, 'bot')
+    assert.equal(opened.sessionMarker.note, '重写脚本')
+    assert.equal(opened.treeHash, treeHashWithoutMarker)
+    assert.deepEqual(
+      opened.resources.map((resource) => resource.path),
+      ['scripts/run.sh']
+    )
+    assert.equal(opened.files.some((file) => file.path.includes('.skill-edit.json')), false)
+    assert.equal(Object.values(opened.contents).some((blob) => blob.data.includes('重写脚本')), false)
+
+    // Broken or empty marker still opens the session with default (undefined) fields.
+    ws.writeFile(dir, '.skill-edit.json', '{not json')
+    const broken = scanSkills(ws).skills.find((skill) => skill.id === 'global/editing')!
+    assert.equal(broken.sessionMarker.present, true)
+    assert.equal(broken.sessionMarker.author, undefined)
+    assert.equal(broken.sessionMarker.note, undefined)
+    assert.equal(broken.treeHash, treeHashWithoutMarker)
+    ws.writeFile(dir, '.skill-edit.json', '')
+    const empty = scanSkills(ws).skills.find((skill) => skill.id === 'global/editing')!
+    assert.equal(empty.sessionMarker.present, true)
+    assert.equal(empty.treeHash, treeHashWithoutMarker)
+
+    // Marker also applies to skills in the disabled root and legacy SKILL.md.disabled skills.
+    const parked = ws.addSkill({ scope: 'global' }, 'parked', { name: 'parked' })
+    const disabledRoot = `${ws.globalSkillsDir}-disabled`
+    fs.mkdirSync(disabledRoot, { recursive: true })
+    fs.renameSync(parked, path.join(disabledRoot, 'parked'))
+    ws.writeFile(path.join(disabledRoot, 'parked'), '.skill-edit.json', '{"note":"停用技能改造"}')
+    const legacy = ws.addSkill({ scope: 'global' }, 'legacy', { name: 'legacy', disabled: true })
+    ws.writeFile(legacy, '.skill-edit.json', '{}')
+    const scan = scanSkills(ws)
+    assert.equal(scan.skills.find((skill) => skill.id === 'global/parked')?.sessionMarker.note, '停用技能改造')
+    assert.equal(scan.skills.find((skill) => skill.id === 'global/legacy')?.sessionMarker.present, true)
+    assert.equal(
+      scan.skills.find((skill) => skill.id === 'global/parked')?.files.some((file) => file.path.startsWith('.')),
+      false
+    )
+  } finally {
+    ws.cleanup()
+  }
+})
+
+test('defaultRoots uses the shared ~/.orca/skills global directory and sibling skills-disabled', () => {
+  const previousGlobal = process.env.SKILL_PANEL_GLOBAL_SKILLS_DIR
+  const previousBots = process.env.SKILL_PANEL_BOTS_DIR
+  delete process.env.SKILL_PANEL_GLOBAL_SKILLS_DIR
+  delete process.env.SKILL_PANEL_BOTS_DIR
+  try {
+    const roots = defaultRoots()
+    assert.equal(roots.globalSkillsDir, path.join(os.homedir(), '.orca', 'skills'))
+    assert.equal(disabledRootFor(roots.globalSkillsDir), path.join(os.homedir(), '.orca', 'skills-disabled'))
+    assert.equal(roots.botsDir, path.join(os.homedir(), '.orca', 'bots'))
+  } finally {
+    if (previousGlobal !== undefined) process.env.SKILL_PANEL_GLOBAL_SKILLS_DIR = previousGlobal
+    if (previousBots !== undefined) process.env.SKILL_PANEL_BOTS_DIR = previousBots
+  }
+  process.env.SKILL_PANEL_GLOBAL_SKILLS_DIR = 'C:/custom/global-skills'
+  try {
+    assert.equal(defaultRoots().globalSkillsDir, 'C:/custom/global-skills')
+  } finally {
+    if (previousGlobal === undefined) delete process.env.SKILL_PANEL_GLOBAL_SKILLS_DIR
+    else process.env.SKILL_PANEL_GLOBAL_SKILLS_DIR = previousGlobal
+  }
+})
+
+test('scanSkills reuses cached large file contents when mtime and size are unchanged', async () => {
+  const ws = createTempWorkspace()
+  try {
+    const dir = ws.addSkill({ scope: 'global' }, 'cached', {
+      name: 'cached',
+      body: `# cached\n${'a'.repeat(20_000)}\n`
+    })
+    ws.writeFile(dir, 'scripts/run.sh', `echo one ${'b'.repeat(20_000)}\n`)
+    const cache = createScanCache()
+    const first = scanSkills(ws, cache)
+    assert.equal(first.skills.length, 1)
+    assert.ok(cache.misses >= 2)
+    assert.equal(cache.hits, 0)
+
+    const hitsAfterFirst = cache.hits
+    const missesAfterFirst = cache.misses
+    const second = scanSkills(ws, cache)
+    assert.equal(second.skills[0].treeHash, first.skills[0].treeHash)
+    assert.equal(second.skills[0].content, first.skills[0].content)
+    assert.equal(cache.misses, missesAfterFirst)
+    assert.equal(cache.hits, hitsAfterFirst + 2)
+
+    // Small files are always re-read, so rapid same-size changes are never served stale.
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    ws.writeFile(dir, 'scripts/small.sh', 'echo a\n')
+    const smallBefore = scanSkills(ws, cache)
+    const smallFileBefore = smallBefore.skills[0].files.find((f) => f.path === 'scripts/small.sh')!
+    ws.writeFile(dir, 'scripts/small.sh', 'echo b\n')
+    const smallAfter = scanSkills(ws, cache)
+    const smallFileAfter = smallAfter.skills[0].files.find((f) => f.path === 'scripts/small.sh')!
+    assert.notEqual(smallFileAfter.hash, smallFileBefore.hash)
+    assert.ok(smallAfter.skills[0].contents[smallFileAfter.hash]?.data.includes('echo b'))
+
+    // Changed large content invalidates only the changed file's cache entry.
+    const missesBeforeLargeChange = cache.misses
+    ws.writeFile(dir, 'scripts/run.sh', `echo two changed ${'c'.repeat(20_000)}\n`)
+    const third = scanSkills(ws, cache)
+    // Changed large resource + the small file (always re-read) => 2 misses.
+    assert.equal(cache.misses, missesBeforeLargeChange + 2)
+    assert.ok(third.skills[0].contents[third.skills[0].files.find((f) => f.path === 'scripts/run.sh')!.hash]?.data.includes('two changed'))
+  } finally {
+    ws.cleanup()
+  }
 })

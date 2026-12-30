@@ -4,6 +4,7 @@ declare module 'node:fs' {
   export type Stats = {
     size: number
     mtimeMs: number
+    ctimeMs: number
     isDirectory(): boolean
     isFile(): boolean
     isSymbolicLink(): boolean
@@ -29,6 +30,7 @@ declare module 'node:fs' {
   export function readFileSync(path: string): Uint8Array
   export function writeFileSync(path: string, data: string | Uint8Array, options?: 'utf8' | WriteFileOptions): void
   export function appendFileSync(path: string, data: string, options?: 'utf8' | WriteFileOptions): void
+  export function utimesSync(path: string, atime: Date | number, mtime: Date | number): void
   export function renameSync(oldPath: string, newPath: string): void
   export function mkdirSync(path: string, options?: { recursive?: boolean }): void
   export function rmdirSync(path: string): void
@@ -64,6 +66,16 @@ declare module 'node:os' {
 }
 
 declare module 'node:child_process' {
+  export type SpawnSyncResult = {
+    status: number | null
+    stdout: string
+    stderr: string
+  }
+  export function spawnSync(
+    command: string,
+    args?: readonly string[],
+    options?: { cwd?: string; env?: Record<string, string | undefined>; encoding?: 'utf8' }
+  ): SpawnSyncResult
   export type ChildStream = {
     setEncoding(encoding: 'utf8'): void
     on(event: 'data', listener: (chunk: string) => void): ChildStream

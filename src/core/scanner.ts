@@ -12,12 +12,55 @@ import type {
 } from '../types'
 import { encodeBlob } from './blobCodec'
 import { parseSkillFile } from './frontmatter'
+import { readSessionMarker, type SessionMarkerRead } from './session'
 import { byteLength, sha256Bytes, sha256Text } from './text'
 import { compareTreePaths, computeTreeHash, normalizeTreeFiles } from './tree'
 
 export const SKILL_FILE = 'SKILL.md'
 export const DISABLED_SKILL_FILE = 'SKILL.md.disabled'
 const MAX_RESOURCES = 500
+/** Small files are always re-read so rapid same-tick same-size edits cannot be served stale. */
+const SCAN_CACHE_MIN_BYTES = 16_384
+
+export type ScanFileCacheEntry = {
+  kind: 'skill' | 'resource'
+  mtimeMs: number
+  ctimeMs: number
+  /** Byte size of the file content at cache time. */
+  size: number
+  hash: string
+  blob: BlobData
+  /** Decoded UTF-8 text for SKILL.md entries. */
+  text?: string
+}
+
+export type ScanCache = {
+  entries: Map<string, ScanFileCacheEntry>
+  hits: number
+  misses: number
+}
+
+export function createScanCache(): ScanCache {
+  return { entries: new Map(), hits: 0, misses: 0 }
+}
+
+function cacheKeyFor(filePath: string): string {
+  const resolved = path.resolve(filePath)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+function cacheEntryMatches(
+  entry: ScanFileCacheEntry | undefined,
+  stat: fs.Stats | null
+): entry is ScanFileCacheEntry {
+  return Boolean(
+    entry &&
+      stat &&
+      entry.mtimeMs === stat.mtimeMs &&
+      entry.ctimeMs === stat.ctimeMs &&
+      entry.size === stat.size
+  )
+}
 
 export type ScannedSkill = {
   id: string
@@ -48,6 +91,8 @@ export type ScannedSkill = {
   /** File contents keyed by sha256 hash (SKILL.md and resources). */
   contents: Record<string, BlobData>
   frontmatter: Record<string, string>
+  /** Explicit edit session marker (`.skill-edit.json`) in the skill directory; never part of the tree. */
+  sessionMarker: SessionMarkerRead
 }
 
 export type ScanResult = {
@@ -70,7 +115,7 @@ export function defaultRoots(): RootConfig {
   return {
     botsDir: envBots && envBots.trim() !== '' ? envBots : path.join(home, '.orca', 'bots'),
     globalSkillsDir:
-      envGlobal && envGlobal.trim() !== '' ? envGlobal : path.join(home, '.qoder-cn', 'skills'),
+      envGlobal && envGlobal.trim() !== '' ? envGlobal : path.join(home, '.orca', 'skills'),
     blobDir: defaultBlobDir()
   }
 }
@@ -180,7 +225,11 @@ type ResourceCollection = {
   contents: Record<string, BlobData>
 }
 
-function collectResources(dirPath: string, warnings: string[]): ResourceCollection {
+function collectResources(
+  dirPath: string,
+  warnings: string[],
+  cache: ScanCache | null
+): ResourceCollection {
   const resources: SkillResource[] = []
   const contents: Record<string, BlobData> = {}
   const visited = new Set<string>()
@@ -222,6 +271,24 @@ function collectResources(dirPath: string, warnings: string[]): ResourceCollecti
       if (stat.isDirectory()) {
         walk(abs, rel)
       } else if (stat.isFile()) {
+        const fileKey = cacheKeyFor(abs)
+        const cached = cache?.entries.get(fileKey)
+        if (
+          cached &&
+          cached.kind === 'resource' &&
+          stat.size >= SCAN_CACHE_MIN_BYTES &&
+          cacheEntryMatches(cached, stat)
+        ) {
+          if (cache) cache.hits++
+          contents[cached.hash] = cached.blob
+          resources.push({
+            path: rel,
+            size: cached.size,
+            hash: cached.hash,
+            encoding: cached.blob.encoding
+          })
+          continue
+        }
         let bytes: Uint8Array
         try {
           bytes = fs.readFileSync(abs)
@@ -233,6 +300,19 @@ function collectResources(dirPath: string, warnings: string[]): ResourceCollecti
         }
         const hash = sha256Bytes(bytes)
         const blob = encodeBlob(bytes)
+        if (cache) {
+          cache.misses++
+          if (stat.size >= SCAN_CACHE_MIN_BYTES) {
+            cache.entries.set(fileKey, {
+              kind: 'resource',
+              mtimeMs: stat.mtimeMs,
+              ctimeMs: stat.ctimeMs,
+              size: stat.size,
+              hash,
+              blob
+            })
+          }
+        }
         contents[hash] = blob
         resources.push({ path: rel, size: bytes.length, hash, encoding: blob.encoding })
       }
@@ -254,7 +334,7 @@ type DirContext = {
   location: 'active' | 'disabled'
 }
 
-function readSkillDir(ctx: DirContext, warnings: string[]): ScannedSkill | null {
+function readSkillDir(ctx: DirContext, warnings: string[], cache: ScanCache | null): ScannedSkill | null {
   const { dirName, dirPath, source, botId, botName } = ctx
   const dirStat = lstatSafe(dirPath)
   if (!dirStat) return null
@@ -320,24 +400,57 @@ function readSkillDir(ctx: DirContext, warnings: string[]): ScannedSkill | null 
     return null
   }
 
+  const fileStat = statSafe(filePath) ?? lstatSafe(filePath)
+  const skillKey = cacheKeyFor(filePath)
+  const cachedSkill = cache?.entries.get(skillKey)
   let content: string
-  try {
-    content = fs.readFileSync(filePath, 'utf8')
-  } catch (error) {
-    warnings.push(
-      `跳过 ${dirPath}：无法读取 ${path.basename(filePath)}（${error instanceof Error ? error.message : String(error)}）`
-    )
-    return null
+  let hash: string
+  let skillBlob: BlobData
+  if (
+    cachedSkill &&
+    cachedSkill.kind === 'skill' &&
+    fileStat !== null &&
+    fileStat.size >= SCAN_CACHE_MIN_BYTES &&
+    cacheEntryMatches(cachedSkill, fileStat) &&
+    cachedSkill.text !== undefined
+  ) {
+    if (cache) cache.hits++
+    content = cachedSkill.text
+    hash = cachedSkill.hash
+    skillBlob = cachedSkill.blob
+  } else {
+    try {
+      content = fs.readFileSync(filePath, 'utf8')
+    } catch (error) {
+      warnings.push(
+        `跳过 ${dirPath}：无法读取 ${path.basename(filePath)}（${error instanceof Error ? error.message : String(error)}）`
+      )
+      return null
+    }
+    hash = sha256Text(content)
+    skillBlob = { encoding: 'utf8', data: content }
+    if (cache && fileStat) {
+      cache.misses++
+      if (fileStat.size >= SCAN_CACHE_MIN_BYTES) {
+        cache.entries.set(skillKey, {
+          kind: 'skill',
+          mtimeMs: fileStat.mtimeMs,
+          ctimeMs: fileStat.ctimeMs,
+          size: fileStat.size,
+          hash,
+          blob: skillBlob,
+          text: content
+        })
+      }
+    }
   }
 
-  const fileStat = statSafe(filePath) ?? lstatSafe(filePath)
   const parsed = parseSkillFile(content)
   const name = (parsed.data.name ?? '').trim() || dirName
   const description = (parsed.data.description ?? '').trim()
-  const hash = sha256Text(content)
-  const skillBlob: BlobData = { encoding: 'utf8', data: content }
-  const collected = collectResources(dirPath, warnings)
+  const collected = collectResources(dirPath, warnings, cache)
 
+  const sessionMarker = readSessionMarker(dirPath)
   const contents: Record<string, BlobData> = { [hash]: skillBlob, ...collected.contents }
   const skillFile: TreeFile = {
     path: SKILL_FILE,
@@ -371,7 +484,8 @@ function readSkillDir(ctx: DirContext, warnings: string[]): ScannedSkill | null 
     files,
     treeHash: computeTreeHash(files),
     contents,
-    frontmatter: parsed.data
+    frontmatter: parsed.data,
+    sessionMarker
   }
 }
 
@@ -381,7 +495,8 @@ function scanDirRoot(
   botId: string | undefined,
   botName: string | undefined,
   location: 'active' | 'disabled',
-  warnings: string[]
+  warnings: string[],
+  cache: ScanCache | null
 ): ScannedSkill[] {
   const skills: ScannedSkill[] = []
   let entries: fs.Dirent[]
@@ -397,13 +512,14 @@ function scanDirRoot(
     const entryStat = lstatSafe(dirPath)
     if (!entryStat) continue
     if (!entryStat.isSymbolicLink() && !entryStat.isDirectory()) continue
-    const skill = readSkillDir({ dirName, dirPath, source, botId, botName, location }, warnings)
+    const skill = readSkillDir({ dirName, dirPath, source, botId, botName, location }, warnings, cache)
     if (skill) skills.push(skill)
   }
   return skills
 }
 
-export function scanSkills(config: RootConfig): ScanResult {
+export function scanSkills(config: RootConfig, cache?: ScanCache): ScanResult {
+  const scanCache = cache ?? null
   const warnings: string[] = []
   const bots = listBots(config)
   const skills: ScannedSkill[] = []
@@ -423,17 +539,17 @@ export function scanSkills(config: RootConfig): ScanResult {
   }
 
   addUnique(
-    scanDirRoot(config.globalSkillsDir, 'global', undefined, undefined, 'active', warnings)
+    scanDirRoot(config.globalSkillsDir, 'global', undefined, undefined, 'active', warnings, scanCache)
   )
   addUnique(
-    scanDirRoot(disabledRootFor(config.globalSkillsDir), 'global', undefined, undefined, 'disabled', warnings)
+    scanDirRoot(disabledRootFor(config.globalSkillsDir), 'global', undefined, undefined, 'disabled', warnings, scanCache)
   )
   for (const bot of bots) {
     if (bot.hasSkillsDir) {
-      addUnique(scanDirRoot(bot.skillsDir, 'bot', bot.id, bot.name, 'active', warnings))
+      addUnique(scanDirRoot(bot.skillsDir, 'bot', bot.id, bot.name, 'active', warnings, scanCache))
     }
     addUnique(
-      scanDirRoot(disabledRootFor(bot.skillsDir), 'bot', bot.id, bot.name, 'disabled', warnings)
+      scanDirRoot(disabledRootFor(bot.skillsDir), 'bot', bot.id, bot.name, 'disabled', warnings, scanCache)
     )
   }
   skills.sort((a, b) => {

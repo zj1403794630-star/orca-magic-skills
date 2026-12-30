@@ -6,6 +6,7 @@ import type {
   ImportSourceKind,
   Provenance,
   RootConfig,
+  SessionCheckpointSummary,
   ShareMode,
   StoredDraft,
   TreeFile,
@@ -19,6 +20,7 @@ import {
   findImportTargetConflict,
   resolveImportTarget
 } from './importing'
+import { loadBlobsForFiles } from './blobs'
 import {
   appendVersion,
   commitPublish,
@@ -43,6 +45,15 @@ import {
   scanSkills,
   type ScannedSkill
 } from './scanner'
+import {
+  clearStoredSession,
+  loadSessionCheckpointSnapshot,
+  loadStoredSession,
+  removeSessionMarker,
+  saveStoredSession,
+  sessionDescriptor,
+  sessionMarkerPath
+} from './session'
 import { normalizeSkillName } from './sharing'
 import { byteLength, normalizeNewlines, serializeSkillFile, sha256Text } from './text'
 import { diffTreeFiles } from './tree'
@@ -614,6 +625,43 @@ export async function enableSkill(
   }
 }
 
+type SessionMarkerBackup = {
+  kind: 'none' | 'file' | 'other'
+  data?: Uint8Array
+  mtimeMs?: number
+}
+
+function backupSessionMarker(dirPath: string): SessionMarkerBackup {
+  const markerPath = sessionMarkerPath(dirPath)
+  const stat = lstatSafe(markerPath)
+  if (!stat) return { kind: 'none' }
+  if (!stat.isFile()) return { kind: 'other' }
+  try {
+    return {
+      kind: 'file',
+      data: fs.readFileSync(markerPath),
+      mtimeMs: stat.mtimeMs
+    }
+  } catch {
+    return { kind: 'other' }
+  }
+}
+
+function restoreSessionMarker(dirPath: string, backup: SessionMarkerBackup): void {
+  if (backup.kind !== 'file' || backup.data === undefined) return
+  if (!lstatSafe(dirPath)) return
+  const markerPath = sessionMarkerPath(dirPath)
+  fs.writeFileSync(markerPath, backup.data)
+  if (backup.mtimeMs !== undefined) {
+    try {
+      const date = new Date(backup.mtimeMs)
+      fs.utimesSync(markerPath, date, date)
+    } catch {
+      // Best-effort mtime restore.
+    }
+  }
+}
+
 export type DeleteSkillResult = {
   entry: TrashEntry
   version: StoredVersion
@@ -643,9 +691,36 @@ export async function deleteSkill(
     trashPath = path.join(trashDir, `${skill.dirName}-${trashId}`)
   }
   assertInside(trashDir, trashPath, '回收站路径')
+
+  // Deleting cancels any active session: remove the in-directory marker and persisted
+  // session/checkpoint state before the directory moves to trash, so restoring it never
+  // resurrects an old session or triggers an accidental auto-session close.
+  const previousSession = await loadStoredSession(store, skill.id)
+  const markerBackup = backupSessionMarker(skill.dirPath)
+  let markerRemoved = false
+  let sessionCleared = false
   try {
+    removeSessionMarker(skill.dirPath)
+    markerRemoved = true
+    await clearStoredSession(store, skill.id)
+    sessionCleared = true
     fs.renameSync(skill.dirPath, trashPath)
   } catch (error) {
+    if (sessionCleared) {
+      try {
+        if (previousSession) await saveStoredSession(store, skill.id, previousSession)
+      } catch {
+        // Best-effort session rollback; surface the original failure.
+      }
+    }
+    if (markerRemoved) {
+      try {
+        restoreSessionMarker(skill.dirPath, markerBackup)
+      } catch {
+        // Best-effort marker rollback; surface the original failure.
+      }
+    }
+    if (error instanceof SkillPanelError) throw error
     throw new SkillPanelError(
       'action_failed',
       `移入回收站失败：${error instanceof Error ? error.message : String(error)}`
@@ -659,17 +734,55 @@ export async function deleteSkill(
     trashPath,
     at: now
   }
-  const trash = await loadTrash(store)
-  await store.set(TRASH_STORAGE_KEY, [entry, ...trash])
-  const version = await appendVersion(store, skill.id, {
-    files: skill.files,
-    contents: skill.contents,
-    origin: 'delete',
-    note: note.trim() || '删除并移入回收站',
-    at: now,
-    existing: snap.versions
-  })
-  return { entry, version, backupVersion: snap.backupVersion }
+  let previousTrash: TrashEntry[] = []
+  let trashStored = false
+  try {
+    previousTrash = await loadTrash(store)
+    await store.set(TRASH_STORAGE_KEY, [entry, ...previousTrash])
+    trashStored = true
+    const version = await appendVersion(store, skill.id, {
+      files: skill.files,
+      contents: skill.contents,
+      origin: 'delete',
+      note: note.trim() || '删除并移入回收站',
+      at: now,
+      existing: snap.versions
+    })
+    return { entry, version, backupVersion: snap.backupVersion }
+  } catch (error) {
+    // Disk move succeeded but trash metadata or the delete version failed: put the directory
+    // back and undo the trash entry so disk and metadata stay consistent. Also restore the
+    // active session marker/state that was cleared for the cancelled delete.
+    let movedBack = false
+    try {
+      fs.renameSync(trashPath, skill.dirPath)
+      movedBack = true
+    } catch {
+      // Leave the directory in trash if rolling back the rename fails.
+    }
+    if (trashStored && movedBack) {
+      try {
+        await store.set(TRASH_STORAGE_KEY, previousTrash)
+      } catch {
+        // Best-effort metadata rollback; surface the original error.
+      }
+    }
+    if (movedBack && markerRemoved) {
+      try {
+        restoreSessionMarker(skill.dirPath, markerBackup)
+      } catch {
+        // Best-effort marker rollback; surface the original error.
+      }
+    }
+    if (sessionCleared) {
+      try {
+        if (previousSession) await saveStoredSession(store, skill.id, previousSession)
+      } catch {
+        // Best-effort session rollback; surface the original error.
+      }
+    }
+    throw error
+  }
 }
 
 export type RestoreTrashResult = {
@@ -696,34 +809,55 @@ export async function restoreTrash(
   if (lstatSafe(entry.originalPath)) {
     throw new SkillPanelError('conflict', `原位置已被占用，无法恢复：${entry.originalPath}`)
   }
+  let moved = false
   try {
     fs.mkdirSync(path.dirname(entry.originalPath), { recursive: true })
     fs.renameSync(entry.trashPath, entry.originalPath)
-  } catch (error) {
-    throw new SkillPanelError(
-      'action_failed',
-      `恢复失败：${error instanceof Error ? error.message : String(error)}`
+    moved = true
+    // Defensive cleanup for trash entries created by older versions (which may still contain
+    // a marker or orphan session key): a restored skill always starts without an active session.
+    removeSessionMarker(entry.originalPath)
+    await clearStoredSession(store, entry.skillId)
+    await store.set(
+      TRASH_STORAGE_KEY,
+      trash.filter((item) => item.trashId !== trashId)
     )
+    const scan = scanSkills(config)
+    const restored = scan.skills.find(
+      (item) => samePath(item.dirPath, entry.originalPath) || item.id === entry.skillId
+    )
+    let version: StoredVersion | null = null
+    if (restored) {
+      version = await appendVersion(store, restored.id, {
+        files: restored.files,
+        contents: restored.contents,
+        origin: 'restore',
+        note: note.trim() || '从回收站恢复',
+        at: now
+      })
+    }
+    return { skillId: entry.skillId, restoredPath: entry.originalPath, version }
+  } catch (error) {
+    if (moved) {
+      // Move back to trash and restore the trash index when metadata/version writing fails.
+      let movedBack = false
+      try {
+        fs.mkdirSync(path.dirname(entry.trashPath), { recursive: true })
+        fs.renameSync(entry.originalPath, entry.trashPath)
+        movedBack = true
+      } catch {
+        // Leave at the original path if rollback rename fails.
+      }
+      if (movedBack) {
+        try {
+          await store.set(TRASH_STORAGE_KEY, trash)
+        } catch {
+          // Best-effort metadata rollback; surface the original error.
+        }
+      }
+    }
+    throw error
   }
-  await store.set(
-    TRASH_STORAGE_KEY,
-    trash.filter((item) => item.trashId !== trashId)
-  )
-  const scan = scanSkills(config)
-  const restored = scan.skills.find(
-    (item) => samePath(item.dirPath, entry.originalPath) || item.id === entry.skillId
-  )
-  let version: StoredVersion | null = null
-  if (restored) {
-    version = await appendVersion(store, restored.id, {
-      files: restored.files,
-      contents: restored.contents,
-      origin: 'restore',
-      note: note.trim() || '从回收站恢复',
-      at: now
-    })
-  }
-  return { skillId: entry.skillId, restoredPath: entry.originalPath, version }
 }
 
 export type ShareSkillInput = {
@@ -809,16 +943,29 @@ export async function shareSkill(
     at: now,
     sourceHash: source.hash
   }
-  await store.set(provenanceKey(targetSkillId), provenance)
+  const provenanceKeyName = provenanceKey(targetSkillId)
   const modeLabel = input.mode === 'symlink' ? '软链接' : '复制'
-  const version = await appendVersion(store, targetSkillId, {
-    files: source.files,
-    contents: source.contents,
-    origin: 'import',
-    note: (input.note ?? '').trim() || `从 ${source.name}（${skillSourceLabel(source)}）${modeLabel}而来`,
-    at: now
-  })
-  return { targetSkillId, targetPath: dest, provenance, version }
+  try {
+    await store.set(provenanceKeyName, provenance)
+    const version = await appendVersion(store, targetSkillId, {
+      files: source.files,
+      contents: source.contents,
+      origin: 'import',
+      note: (input.note ?? '').trim() || `从 ${source.name}（${skillSourceLabel(source)}）${modeLabel}而来`,
+      at: now
+    })
+    return { targetSkillId, targetPath: dest, provenance, version }
+  } catch (error) {
+    // Remove the created link/copy and provenance so a late metadata/version failure leaves
+    // the target bot exactly as it was.
+    try {
+      fs.rmSync(dest, { recursive: true, force: true })
+    } catch {
+      // Best-effort cleanup; surface the original error.
+    }
+    await store.delete(provenanceKeyName).catch(() => undefined)
+    throw error
+  }
 }
 
 export type PublishImportInput = {
@@ -974,4 +1121,178 @@ export async function recordSkillVersion(
     note,
     at: now
   })
+}
+
+
+export type SessionCommitResult = {
+  skillId: string
+  version?: StoredVersion
+  recorded: boolean
+  message: string
+}
+
+/**
+ * Session commit ("完成并记录版本"): removes the `.skill-edit.json` marker, appends exactly one
+ * `session` version when the final tree differs from the newest version (or is the first version
+ * ever recorded for the skill), then clears the persisted session and its checkpoint.
+ */
+export async function commitSkillSession(
+  config: RootConfig,
+  store: StoreLike,
+  skillId: string,
+  note: string,
+  now: number
+): Promise<SessionCommitResult> {
+  const skill = resolveSkill(config, skillId)
+  assertInsideSkillRoots(config, skill.dirPath, '技能目录')
+  const stored = await loadStoredSession(store, skill.id)
+  const marker = skill.sessionMarker
+  if (!marker.present && !(stored && stored.open)) {
+    throw new SkillPanelError('invalid_params', '当前没有进行中的修改会话（标记文件已不存在）。')
+  }
+  const descriptor = sessionDescriptor({
+    author: marker.author ?? stored?.author,
+    note: marker.note ?? stored?.note
+  })
+  const extraNote = note.trim()
+  const suffix = extraNote ? `；发布说明：${extraNote}` : ''
+  const versions = await loadStoredVersions(store, skill.id)
+  const last = versions[versions.length - 1]
+  let version: StoredVersion | undefined
+  if (!last) {
+    version = await appendVersion(store, skill.id, {
+      files: skill.files,
+      contents: skill.contents,
+      origin: 'session',
+      note: `会话结束：首次记录整目录快照（${descriptor}）；${summarizeTreeDeltaForSession([], skill.files)}${suffix}`,
+      at: now,
+      existing: versions
+    })
+  } else if (last.treeHash !== skill.treeHash) {
+    const lastSkill = last.files.find((file) => file.path === 'SKILL.md')
+    const skillFile = skill.files.find((file) => file.path === 'SKILL.md')
+    const contentChanged = Boolean(lastSkill && skillFile && lastSkill.hash !== skillFile.hash)
+    version = await appendVersion(store, skill.id, {
+      files: skill.files,
+      contents: skill.contents,
+      origin: 'session',
+      note: `${contentChanged ? '会话结束：检测到外部修改' : '会话结束：SKILL.md 未变'}（${descriptor}）；${summarizeTreeDeltaForSession(last.files, skill.files)}${suffix}`,
+      at: now,
+      existing: versions
+    })
+  }
+  removeSessionMarker(skill.dirPath)
+  await clearStoredSession(store, skill.id)
+  return {
+    skillId: skill.id,
+    version,
+    recorded: Boolean(version),
+    message: version
+      ? `已结束修改会话并记录 1 个版本（${version.id}）`
+      : '已结束修改会话；内容与最新版本一致，未记录新版本。'
+  }
+}
+
+function summarizeTreeDeltaForSession(oldFiles: TreeFile[], newFiles: TreeFile[]): string {
+  const delta = diffTreeFiles(oldFiles, newFiles)
+  return `文件变化：新增 ${delta.added.length}、修改 ${delta.modified.length}、删除 ${delta.removed.length}`
+}
+
+export type SessionAbandonResult = {
+  skillId: string
+  restored: boolean
+  restoredVersionId?: string
+  restoredVersionLabel?: string
+  message: string
+}
+
+/**
+ * Session abandon ("放弃修改"): removes the marker and, when historical versions exist, restores
+ * the whole directory to the newest version. A skill without any version is handled conservatively:
+ * only the marker/session is cleared and disk files are kept as unrecorded changes.
+ */
+export async function abandonSkillSession(
+  config: RootConfig,
+  store: StoreLike,
+  skillId: string,
+  now: number
+): Promise<SessionAbandonResult> {
+  void now
+  const skill = resolveSkill(config, skillId)
+  assertInsideSkillRoots(config, skill.dirPath, '技能目录')
+  const stored = await loadStoredSession(store, skill.id)
+  if (!skill.sessionMarker.present && !(stored && stored.open)) {
+    throw new SkillPanelError('invalid_params', '当前没有进行中的修改会话（标记文件已不存在）。')
+  }
+  const versions = await loadStoredVersions(store, skill.id)
+  const last = versions[versions.length - 1]
+  let restored = false
+  if (last && last.treeHash !== skill.treeHash) {
+    const contents = await loadBlobsForFiles(store.blobs, last.files)
+    const target: TreeSnapshot = { files: last.files, treeHash: last.treeHash, contents }
+    applyTreeToDisk(skill, target, snapshotOf(skill))
+    restored = true
+  }
+  removeSessionMarker(skill.dirPath)
+  await clearStoredSession(store, skill.id)
+  if (!last) {
+    return {
+      skillId: skill.id,
+      restored: false,
+      message:
+        '已放弃修改：删除标记并结束会话。该技能没有任何历史版本，未删除或还原任何文件（当前磁盘内容保留为未记录改动；如需留存可手动记录为新版本）。'
+    }
+  }
+  const label = `v${versions.length}`
+  return {
+    skillId: skill.id,
+    restored,
+    restoredVersionId: last.id,
+    restoredVersionLabel: label,
+    message: restored
+      ? `已放弃修改：删除标记并把技能目录恢复到最新版本 ${label}（未新增版本）。`
+      : `已放弃修改：删除标记；技能目录已与最新版本 ${label} 一致，无需还原。`
+  }
+}
+
+export type RestoreCheckpointResult = {
+  skillId: string
+  fileCount: number
+  message: string
+}
+
+/** Restores the open session's checkpoint back onto disk without ending the session or versioning. */
+export async function restoreSessionCheckpoint(
+  config: RootConfig,
+  store: StoreLike,
+  skillId: string,
+  checkpoint: SessionCheckpointSummary,
+  now: number
+): Promise<RestoreCheckpointResult> {
+  const skill = resolveSkill(config, skillId)
+  assertInsideSkillRoots(config, skill.dirPath, '技能目录')
+  if (!skill.sessionMarker.present) {
+    throw new SkillPanelError('conflict', '修改会话已结束（标记文件不存在），无法恢复检查点。')
+  }
+  const stored = await loadStoredSession(store, skill.id)
+  if (!stored || !stored.open) {
+    throw new SkillPanelError('not_found', '当前没有进行中的修改会话，无法恢复检查点。')
+  }
+  const snapshot = await loadSessionCheckpointSnapshot(store, checkpoint)
+  const current = snapshotOf(skill)
+  if (current.treeHash === snapshot.treeHash) {
+    throw new SkillPanelError('invalid_params', '当前技能目录内容已与检查点一致，无需恢复。')
+  }
+  applyTreeToDisk(skill, snapshot, current)
+  await saveStoredSession(store, skill.id, {
+    ...stored,
+    open: true,
+    updatedAt: now,
+    checkpoint
+  })
+  return {
+    skillId: skill.id,
+    fileCount: snapshot.files.length,
+    message: `已将技能目录恢复到会话检查点（${snapshot.files.length} 个文件，未记录版本，会话仍在进行中）`
+  }
 }

@@ -1,5 +1,8 @@
 // Domain types shared by the worker, the panel and the tests (plain JSON, no Orca imports).
 
+/** Diff-side sentinel: compare against an empty skill baseline (no files, empty SKILL.md). */
+export const EMPTY_DIFF_REF = 'empty-baseline'
+
 export type SkillSource = 'global' | 'bot'
 
 export type RootConfig = {
@@ -7,6 +10,37 @@ export type RootConfig = {
   globalSkillsDir: string
   /** Directory on disk holding content-addressed snapshot blobs (default ~/.orca/skill-panel/blobs). */
   blobDir?: string
+}
+
+export type MigrationStatus = {
+  needsMigration: boolean
+  currentGlobalDir: string
+  currentStorageHasData: boolean
+  legacyStorage?: { path: string; keyCount: number; spKeyCount: number }
+  legacyGlobalDir?: { path: string; skillCount: number }
+  scriptHint: string
+}
+
+export type AutoPolicyCapture = {
+  autoSessionIdleMinutes: number
+  autoWriteDebounceMinutes: number
+}
+
+export type AutoPolicySettings = {
+  defaults: AutoPolicyCapture
+  configured: {
+    autoSessionIdleMinutes: number | null
+    autoWriteDebounceMinutes: number | null
+  }
+  effective: AutoPolicyCapture
+  envOverrides: {
+    autoSessionIdle: boolean
+    autoWriteDebounce: boolean
+  }
+  effectiveSource: {
+    autoSessionIdle: 'env' | 'config' | 'default'
+    autoWriteDebounce: 'env' | 'config' | 'default'
+  }
 }
 
 export type BotInfo = {
@@ -59,6 +93,8 @@ export type VersionOrigin =
   | 'baseline'
   | 'edit'
   | 'external'
+  | 'auto-write'
+  | 'session'
   | 'rollback'
   | 'backup'
   | 'create'
@@ -101,7 +137,7 @@ export type FileChange = {
   newHash?: string
   oldSize?: number
   newSize?: number
-  /** Unified diff for modified UTF-8 text files under the inline size cap. */
+  /** Unified diff for added/removed/modified UTF-8 text files under the inline size cap. */
   diff?: DiffResult
   /** The inline diff was skipped (binary, too large, or page byte budget reached). */
   diffOmitted?: boolean
@@ -112,6 +148,35 @@ export type FileChangeStats = {
   added: number
   modified: number
   removed: number
+}
+
+/** Summary of the checkpoint stored while an explicit edit session is open. */
+export type SessionCheckpointSummary = {
+  at: number
+  treeHash: string
+  /** sha256 of SKILL.md in the checkpoint. */
+  hash: string
+  size: number
+  fileCount: number
+  /** Hash of the manifest blob in the blob store (file list only, no contents). */
+  filesHash: string
+}
+
+/** Session state exposed in `skills.refresh` / `skills.detail` summaries. */
+export type SkillSessionSummary = {
+  /** True while the `.skill-edit.json` marker exists on disk: the skill is being edited. */
+  active: boolean
+  /** True when the plugin opened this session automatically from an observed agent write tool. */
+  auto?: boolean
+  /** Marker file name (always `.skill-edit.json`). */
+  markerFile: string
+  author?: string
+  note?: string
+  /** When the marker was first seen (or its mtime). */
+  startedAt: number
+  /** Last refresh time that observed the open session. */
+  updatedAt: number
+  checkpoint?: SessionCheckpointSummary
 }
 
 export type VersionSummary = {
@@ -162,6 +227,8 @@ export type SkillSummary = {
   activeVersionNumber?: number
   provenance?: Provenance
   importSource?: ImportRecord
+  /** Present while an explicit edit session (`.skill-edit.json` marker) is open. */
+  session?: SkillSessionSummary
 }
 
 export type DiffResult = {
@@ -172,9 +239,20 @@ export type DiffResult = {
   truncated: boolean
 }
 
+/** One rendered row of a unified diff (hunk header, context, added, removed, or meta note). */
+export type UnifiedDiffRow = {
+  kind: 'hunk' | 'context' | 'add' | 'del' | 'meta'
+  marker: '+' | '-' | ' ' | ''
+  oldLine: number | null
+  newLine: number | null
+  text: string
+}
+
 /** Slim skill detail returned by `skills.detail`; content/versions/diffs are lazy requests. */
 export type SkillDetail = {
   summary: SkillSummary
+  /** Convenience copy of `summary.session` while an explicit edit session is open. */
+  session?: SkillSessionSummary
   /** First page of the skill's resource files (see `skills.files` for more). */
   resources: SkillResource[]
   resourceTotal: number
@@ -186,6 +264,9 @@ export type SkillDetail = {
   pendingFileCount: number
   /** Only resource files differ from the newest recorded version (SKILL.md unchanged). */
   pendingResourcesChanged: boolean
+  /** Bounded SKILL.md preview shown before the full content is lazily loaded (edit/source view). */
+  skillPreview?: string
+  skillPreviewTruncated?: boolean
 }
 
 export type ShareMode = 'copy' | 'symlink'
@@ -266,14 +347,38 @@ export type RefreshResult = {
   scannedAt: number
   roots: RootConfig
   baselineCreated: number
+  /** Number of skills whose open edit session ended and recorded a version in this refresh. */
+  sessionRecorded: number
+  /** Number of skills currently being edited (marker present, session open). */
+  sessionsActive: number
+  /** Number of auto-opened sessions idle-closed and recorded as one session version in this refresh. */
+  autoSessionRecorded: number
+  /** Number of undeclared direct-write versions auto-recorded in this refresh. */
+  autoRecorded: number
+  /** Number of consecutive undeclared direct writes merged into an existing auto-recorded version. */
+  autoMerged: number
+  /** Deprecated: kept for compatibility (always 0). */
   externalRecorded: number
+}
+
+/** Paged view of the open session's checkpoint (metadata + file manifest + SKILL.md preview). */
+export type CheckpointPage = {
+  id: string
+  checkpoint: SessionCheckpointSummary
+  files: TreeFile[]
+  total: number
+  offset: number
+  limit: number
+  hasMore: boolean
+  skillPreview?: string
+  skillPreviewTruncated?: boolean
 }
 
 export type DiffRequest = {
   id: string
-  /** Version id, or `current` for the live disk content. */
+  /** Version id, `EMPTY_DIFF_REF` for the empty baseline, or `current` for the live disk content. */
   from: string
-  /** Version id, or `current` for the live disk content. */
+  /** Version id, `EMPTY_DIFF_REF` for the empty baseline, or `current` for the live disk content. */
   to: string
   /** Page of file-level changes to return (default 0). */
   fileOffset?: number
@@ -371,6 +476,9 @@ export type ProposalKind =
   | 'delete'
   | 'rollback'
   | 'restore'
+  | 'session-commit'
+  | 'session-abandon'
+  | 'checkpoint-restore'
 
 type ProposalBase = {
   id: string
@@ -428,6 +536,14 @@ export type Proposal =
   | (ProposalBase & { kind: 'delete'; skillId: string })
   | (ProposalBase & { kind: 'rollback'; skillId: string; versionId: string })
   | (ProposalBase & { kind: 'restore'; trashId: string; skillId: string })
+  | (ProposalBase & { kind: 'session-commit'; skillId: string })
+  | (ProposalBase & { kind: 'session-abandon'; skillId: string })
+  | (ProposalBase & {
+      kind: 'checkpoint-restore'
+      skillId: string
+      /** Checkpoint captured when the proposal was created (immutable even if the session refreshes). */
+      checkpoint: SessionCheckpointSummary
+    })
 
 export type CreateProposalInput =
   | {
@@ -462,6 +578,31 @@ export type CreateProposalInput =
   | { kind: 'delete'; skillId: string; note?: string }
   | { kind: 'rollback'; skillId: string; versionId: string; note?: string }
   | { kind: 'restore'; trashId: string; note?: string }
+  | { kind: 'session-commit'; skillId: string; note?: string }
+  | { kind: 'session-abandon'; skillId: string; note?: string }
+  | { kind: 'checkpoint-restore'; skillId: string; note?: string }
+
+export type DirectOperationKind =
+  | 'edit'
+  | 'create'
+  | 'import'
+  | 'share'
+  | 'rollback'
+  | 'restore'
+  | 'session-commit'
+  | 'session-abandon'
+  | 'checkpoint-restore'
+
+/** Input for operations that are confirmed in a modal and executed directly (no stored proposal). */
+export type DirectOperationInput = Extract<CreateProposalInput, { kind: DirectOperationKind }>
+
+export type OperationExecuteResult = {
+  id: string
+  kind: ProposalKind
+  versionId?: string
+  backupVersionId?: string
+  message: string
+}
 
 export type ProposalPreviewSummary = {
   title: string

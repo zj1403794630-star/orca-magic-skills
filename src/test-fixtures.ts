@@ -29,7 +29,7 @@ export type TempWorkspace = RootConfig & {
 export function createTempWorkspace(): TempWorkspace {
   const root = path.join(
     os.tmpdir(),
-    `skill-panel-test-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+    `magic-skills-test-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
   )
   const botsDir = path.join(root, 'bots')
   const globalSkillsDir = path.join(root, 'global-skills')

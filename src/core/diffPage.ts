@@ -48,8 +48,8 @@ function countMeta(metas: ChangeMeta[]): FileChangeStats {
 
 /**
  * Builds one bounded page of file-level changes between two directory manifests.
- * Inline unified diffs are only computed for modified UTF-8 text files small enough to fit,
- * and are omitted (with `diffOmitted: true`) once the page byte budget is reached.
+ * Inline unified diffs are computed for added/removed/modified UTF-8 text files small enough
+ * to fit, and are omitted (with `diffOmitted: true`) once the page byte budget is reached.
  */
 export async function buildFileChangePage(params: {
   fromFiles: TreeFile[]
@@ -87,47 +87,46 @@ export async function buildFileChangePage(params: {
   const fileChanges: FileChange[] = []
 
   for (const meta of pageMetas) {
-    if (meta.type === 'added') {
-      const file = meta.newFile!
-      fileChanges.push({
-        path: meta.path,
-        type: 'added',
-        newHash: file.hash,
-        newSize: file.size
-      })
-      continue
-    }
-    if (meta.type === 'removed') {
-      const file = meta.oldFile!
-      fileChanges.push({
-        path: meta.path,
-        type: 'removed',
-        oldHash: file.hash,
-        oldSize: file.size
-      })
-      continue
-    }
-    const oldFile = meta.oldFile!
-    const newFile = meta.newFile!
-    const change: FileChange = {
-      path: meta.path,
-      type: 'modified',
-      oldHash: oldFile.hash,
-      newHash: newFile.hash,
-      oldSize: oldFile.size,
-      newSize: newFile.size
-    }
+    const oldFile = meta.oldFile ?? null
+    const newFile = meta.newFile ?? null
+    const change: FileChange =
+      meta.type === 'added'
+        ? {
+            path: meta.path,
+            type: 'added',
+            newHash: newFile!.hash,
+            newSize: newFile!.size
+          }
+        : meta.type === 'removed'
+          ? {
+              path: meta.path,
+              type: 'removed',
+              oldHash: oldFile!.hash,
+              oldSize: oldFile!.size
+            }
+          : {
+              path: meta.path,
+              type: 'modified',
+              oldHash: oldFile!.hash,
+              newHash: newFile!.hash,
+              oldSize: oldFile!.size,
+              newSize: newFile!.size
+            }
+
     if (params.omitSkillDiff && meta.path === SKILL_PATH) {
       change.diffOmitted = true
       fileChanges.push(change)
       continue
     }
-    if (oldFile.encoding === 'base64' || newFile.encoding === 'base64') {
+    if (oldFile?.encoding === 'base64' || newFile?.encoding === 'base64') {
       change.binary = true
       fileChanges.push(change)
       continue
     }
-    if (oldFile.size > MAX_INLINE_DIFF_FILE_SIZE || newFile.size > MAX_INLINE_DIFF_FILE_SIZE) {
+    if (
+      (oldFile && oldFile.size > MAX_INLINE_DIFF_FILE_SIZE) ||
+      (newFile && newFile.size > MAX_INLINE_DIFF_FILE_SIZE)
+    ) {
       change.diffOmitted = true
       fileChanges.push(change)
       continue
@@ -137,18 +136,24 @@ export async function buildFileChangePage(params: {
       fileChanges.push(change)
       continue
     }
-    const [oldBlob, newBlob]: [BlobData | null, BlobData | null] = await Promise.all([
-      params.blobs.get(oldFile.hash),
-      params.blobs.get(newFile.hash)
-    ])
-    const oldText = oldBlob ? blobToText(oldBlob) : null
-    const newText = newBlob ? blobToText(newBlob) : null
-    if (oldText === null || newText === null) {
+    const oldBlob: BlobData | null = oldFile ? await params.blobs.get(oldFile.hash) : null
+    const newBlob: BlobData | null = newFile ? await params.blobs.get(newFile.hash) : null
+    if ((oldFile && oldBlob === null) || (newFile && newBlob === null)) {
       change.binary = true
       fileChanges.push(change)
       continue
     }
-    const diff = capDiff(diffLines(oldText, newText), FILE_DIFF_UNIFIED_CAP)
+    const oldText = oldBlob ? blobToText(oldBlob) : ''
+    const newText = newBlob ? blobToText(newBlob) : ''
+    if (
+      (oldFile && oldText === null) ||
+      (newFile && newText === null)
+    ) {
+      change.binary = true
+      fileChanges.push(change)
+      continue
+    }
+    const diff = capDiff(diffLines(oldText ?? '', newText ?? ''), FILE_DIFF_UNIFIED_CAP)
     const candidate: FileChange = { ...change, diff }
     const size = jsonByteLength(candidate)
     if (used + size > budget) {

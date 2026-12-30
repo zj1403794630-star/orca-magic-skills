@@ -8,7 +8,7 @@ import { defineCheck } from 'orca/testing'
 import { byteLength, serializeSkillFile, sha256Text } from './core/text'
 import { computeTreeHash } from './core/tree'
 
-const fixtureRoot = path.join(os.tmpdir(), 'orca-skill-panel-check-fixture')
+const fixtureRoot = path.join(os.tmpdir(), 'magic-skills-check-fixture')
 
 type CheckRoots = { botsDir: string; globalSkillsDir: string; blobDir: string }
 

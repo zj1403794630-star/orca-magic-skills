@@ -11,6 +11,18 @@ import type {
 import { loadBlobsForFiles, storeBlobsForFiles } from './blobs'
 import { SkillPanelError } from './errors'
 import { analyzeSkillContent, blockingIssues } from './risk'
+import {
+  clearStoredSession,
+  loadStoredSession,
+  removeSessionMarker,
+  saveStoredSession,
+  sessionDescriptor,
+  storeSessionCheckpoint,
+  touchSessionMarker,
+  type SessionMarkerRead,
+  type StoredSession
+} from './session'
+import { autoSessionIdleMs, autoSessionIdleMinutes, autoWriteDebounceMs } from './limits'
 import type { StoreLike } from './store'
 import { byteLength, sha256Text, shortHash } from './text'
 import { computeTreeHash, normalizeTreeFiles, summarizeTreeDelta } from './tree'
@@ -20,13 +32,26 @@ export type { StoreLike } from './store'
 export type StoredVersion = VersionSummary & { files: TreeFile[] }
 
 const VERSIONS_PREFIX = 'sp.versions.'
+const VERSION_INDEX_PREFIX = 'sp.versionIndex.'
+const VERSION_ENTRY_PREFIX = 'sp.version.'
 
 function encodeKey(id: string): string {
   return encodeURIComponent(id)
 }
 
+/** Legacy aggregate key (array of version objects); read for migration, then removed. */
 export function versionsStorageKey(skillId: string): string {
   return `${VERSIONS_PREFIX}${encodeKey(skillId)}`
+}
+
+/** Small index of version ids (oldest to newest). */
+export function versionIndexStorageKey(skillId: string): string {
+  return `${VERSION_INDEX_PREFIX}${encodeKey(skillId)}`
+}
+
+/** One version snapshot per key, so large manifests never share a 256 KiB storage value. */
+export function versionStorageKey(skillId: string, versionId: string): string {
+  return `${VERSION_ENTRY_PREFIX}${encodeKey(skillId)}.${encodeKey(versionId)}`
 }
 
 function isStoredVersion(value: unknown): value is StoredVersion {
@@ -41,21 +66,100 @@ function isStoredVersion(value: unknown): value is StoredVersion {
   )
 }
 
+function normalizeStoredVersion(version: StoredVersion): StoredVersion {
+  const files = normalizeTreeFiles(Array.isArray(version.files) ? version.files : [])
+  const skillFile = files.find((file) => file.path === 'SKILL.md')
+  return {
+    ...version,
+    hash: skillFile?.hash ?? version.hash,
+    size: skillFile?.size ?? (typeof version.size === 'number' ? version.size : 0),
+    treeHash: files.length > 0 ? computeTreeHash(files) : (version.treeHash ?? ''),
+    fileCount: files.length,
+    files
+  }
+}
+
+function parseVersionIndex(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null
+  if (!value.every((item) => typeof item === 'string' && item !== '')) return null
+  return value as string[]
+}
+
+async function writeVersionEntries(
+  store: StoreLike,
+  skillId: string,
+  versions: StoredVersion[]
+): Promise<void> {
+  for (const version of versions) {
+    await store.set(versionStorageKey(skillId, version.id), version)
+  }
+  await store.set(versionIndexStorageKey(skillId), versions.map((version) => version.id))
+}
+
+/**
+ * Reads versions from the split index + per-version keys. Legacy aggregate values
+ * (`sp.versions.<skillId>` array of objects) are migrated in place on first read; the legacy key is
+ * removed only after all per-version entries and the index were written.
+ */
 export async function loadStoredVersions(store: StoreLike, skillId: string): Promise<StoredVersion[]> {
-  const raw = await store.get(versionsStorageKey(skillId))
-  if (!Array.isArray(raw)) return []
-  return raw.filter(isStoredVersion).map((version) => {
-    const files = normalizeTreeFiles(Array.isArray(version.files) ? version.files : [])
-    const skillFile = files.find((file) => file.path === 'SKILL.md')
-    return {
-      ...version,
-      hash: skillFile?.hash ?? version.hash,
-      size: skillFile?.size ?? (typeof version.size === 'number' ? version.size : 0),
-      treeHash: files.length > 0 ? computeTreeHash(files) : (version.treeHash ?? ''),
-      fileCount: files.length,
-      files
+  const indexRaw = await store.get(versionIndexStorageKey(skillId))
+  if (indexRaw !== null && indexRaw !== undefined) {
+    const ids = parseVersionIndex(indexRaw)
+    if (ids === null) {
+      throw new SkillPanelError('action_failed', `版本索引损坏，无法读取：${skillId}`)
     }
-  })
+    const versions: StoredVersion[] = []
+    for (const versionId of ids) {
+      const raw = await store.get(versionStorageKey(skillId, versionId))
+      if (!isStoredVersion(raw)) {
+        throw new SkillPanelError(
+          'action_failed',
+          `版本快照缺失或损坏：${skillId} / ${versionId}`
+        )
+      }
+      versions.push(normalizeStoredVersion(raw))
+    }
+    return versions
+  }
+
+  const legacyRaw = await store.get(versionsStorageKey(skillId))
+  if (!Array.isArray(legacyRaw)) return []
+  const legacyVersions = legacyRaw.filter(isStoredVersion).map(normalizeStoredVersion)
+  await writeVersionEntries(store, skillId, legacyVersions)
+  // Keep going if deleting the old key fails; the new index is authoritative from now on.
+  await store.delete(versionsStorageKey(skillId)).catch(() => undefined)
+  return legacyVersions
+}
+
+/**
+ * Startup sweep for legacy aggregate keys that no scan will load (e.g. skills in trash).
+ * Migrates each legacy key into per-version entries + index, or removes a stale legacy key when
+ * an index already exists.
+ */
+export async function migrateLegacyVersionKeys(
+  store: StoreLike,
+  storageKeys: readonly string[]
+): Promise<void> {
+  for (const key of storageKeys) {
+    if (!key.startsWith(VERSIONS_PREFIX)) continue
+    let skillId: string
+    try {
+      skillId = decodeURIComponent(key.slice(VERSIONS_PREFIX.length))
+    } catch {
+      continue
+    }
+    if (skillId === '') continue
+    const indexRaw = await store.get(versionIndexStorageKey(skillId))
+    if (indexRaw !== null && indexRaw !== undefined) {
+      await store.delete(key).catch(() => undefined)
+      continue
+    }
+    try {
+      await loadStoredVersions(store, skillId)
+    } catch {
+      // Corrupt legacy value: leave it in place rather than deleting data silently.
+    }
+  }
 }
 
 export function toPublicVersion(version: StoredVersion): VersionSummary {
@@ -148,7 +252,18 @@ export async function appendVersion(
     files
   }
   await storeBlobsForFiles(store.blobs, files, input.contents)
-  await store.set(versionsStorageKey(skillId), [...versions, version])
+  const entryKey = versionStorageKey(skillId, id)
+  try {
+    await store.set(entryKey, version)
+    await store.set(
+      versionIndexStorageKey(skillId),
+      [...versions.map((item) => item.id), id]
+    )
+  } catch (error) {
+    // Never leave an unreferenced version object behind when updating the index fails.
+    await store.delete(entryKey).catch(() => undefined)
+    throw error
+  }
   return version
 }
 
@@ -162,8 +277,7 @@ export async function annotateVersion(
   const index = versions.findIndex((version) => version.id === versionId)
   if (index === -1) throw new SkillPanelError('not_found', `找不到版本 ${versionId}`)
   const updated: StoredVersion = { ...versions[index], note: note.trim() }
-  versions[index] = updated
-  await store.set(versionsStorageKey(skillId), versions)
+  await store.set(versionStorageKey(skillId, updated.id), updated)
   return updated
 }
 
@@ -172,15 +286,40 @@ export type SyncHistoryInput = {
   treeHash?: string
   contents: Record<string, BlobData>
   at: number
+  /** Explicit edit session marker read from the skill directory. */
+  marker?: SessionMarkerRead
+  /** Skill directory; needed to remove an idle-expired auto marker during refresh. */
+  dirPath?: string
 }
 
 export type SyncHistoryResult = {
-  kind: 'baseline' | 'external' | 'unchanged'
+  kind:
+    | 'baseline'
+    | 'session-open'
+    | 'session-recorded'
+    | 'auto-session-recorded'
+    | 'auto-session-closed'
+    | 'auto-recorded'
+    | 'auto-merged'
+    | 'unchanged'
   version?: StoredVersion
   versions: StoredVersion[]
+  session?: StoredSession
 }
 
-/** Called on every refresh: creates the first baseline, or records an outside change as a version. */
+function idleMinutesLabel(): string {
+  const minutes = autoSessionIdleMinutes()
+  return Number.isInteger(minutes) ? String(minutes) : minutes.toFixed(1)
+}
+
+/**
+ * Called on every refresh. Explicit sessions (.skill-edit.json present) only store a checkpoint
+ * and never append versions; when a recorded session's marker disappears, one version is appended
+ * for the net change (if any). Auto-opened sessions (marker has `auto: true`) close themselves
+ * after the idle window, recording one session version with an explicit auto-close note.
+ * Undeclared direct disk writes are auto-recorded as `auto-write` versions, merging consecutive
+ * changes within the debounce window. The first-ever scan without a marker creates a baseline.
+ */
 export async function syncHistory(
   store: StoreLike,
   skillId: string,
@@ -190,6 +329,129 @@ export async function syncHistory(
   const treeHash = input.treeHash ?? computeTreeHash(files)
   const versions = await loadStoredVersions(store, skillId)
   const last = versions[versions.length - 1]
+  const marker = input.marker ?? { present: false, mtimeMs: 0 }
+  const storedSession = await loadStoredSession(store, skillId)
+  const skillFile = files.find((file) => file.path === 'SKILL.md')
+
+  if (marker.present) {
+    const isAuto = marker.auto === true
+    const previousCheckpoint =
+      storedSession && storedSession.open ? storedSession.checkpoint : undefined
+    const changedSinceCheckpoint = Boolean(
+      previousCheckpoint && previousCheckpoint.treeHash !== treeHash
+    )
+    let lastActivityAt =
+      marker.mtimeMs > 0 ? Math.min(Math.floor(marker.mtimeMs), input.at) : input.at
+    if (isAuto && changedSinceCheckpoint) {
+      // Writes that bypassed the hooks (bash/external tools) still count as activity.
+      lastActivityAt = Math.max(lastActivityAt, input.at)
+      if (input.dirPath) touchSessionMarker(input.dirPath, input.at)
+    }
+
+    const idleMs = autoSessionIdleMs()
+    if (isAuto && input.dirPath && idleMs > 0 && input.at - lastActivityAt >= idleMs) {
+      const descriptor = sessionDescriptor({
+        author: marker.author ?? storedSession?.author,
+        note: marker.note ?? storedSession?.note
+      })
+      const idle = idleMinutesLabel()
+      let version: StoredVersion | undefined
+      if (!last) {
+        version = await appendVersion(store, skillId, {
+          files,
+          contents: input.contents ?? {},
+          origin: 'session',
+          note: `自动会话收尾（空闲 ${idle} 分钟，${descriptor}）：首次记录整目录快照；${summarizeTreeDelta([], files)}`,
+          at: input.at,
+          existing: versions
+        })
+      } else if (last.treeHash !== treeHash) {
+        const lastSkill = last.files.find((file) => file.path === 'SKILL.md')
+        const contentChanged = Boolean(lastSkill && skillFile && lastSkill.hash !== skillFile.hash)
+        version = await appendVersion(store, skillId, {
+          files,
+          contents: input.contents ?? {},
+          origin: 'session',
+          note: `自动会话收尾（空闲 ${idle} 分钟，${descriptor}）：${
+            contentChanged ? '检测到修改（SKILL.md 有变化）' : 'SKILL.md 未变'
+          }；${summarizeTreeDelta(last.files, files)}`,
+          at: input.at,
+          existing: versions
+        })
+      }
+      removeSessionMarker(input.dirPath)
+      await clearStoredSession(store, skillId)
+      if (version) {
+        return { kind: 'auto-session-recorded', version, versions: [...versions, version] }
+      }
+      return { kind: 'auto-session-closed', versions }
+    }
+
+    const startedAt =
+      storedSession && storedSession.open && storedSession.startedAt > 0
+        ? storedSession.startedAt
+        : marker.mtimeMs > 0
+          ? Math.min(Math.floor(marker.mtimeMs), input.at)
+          : input.at
+    const checkpoint = await storeSessionCheckpoint(
+      store,
+      files,
+      input.contents,
+      input.at,
+      storedSession && storedSession.open ? storedSession.checkpoint : undefined
+    )
+    const session: StoredSession = {
+      open: true,
+      ...(isAuto ? { auto: true } : {}),
+      ...(marker.author ?? storedSession?.author
+        ? { author: marker.author ?? storedSession?.author }
+        : {}),
+      ...(marker.note ?? storedSession?.note ? { note: marker.note ?? storedSession?.note } : {}),
+      startedAt,
+      updatedAt: input.at,
+      checkpoint
+    }
+    await saveStoredSession(store, skillId, session)
+    return { kind: 'session-open', versions, session }
+  }
+
+  if (storedSession && storedSession.open) {
+    const descriptor = sessionDescriptor(storedSession)
+    const closePrefix = storedSession.auto
+      ? '自动会话结束（标记已删除）'
+      : '会话结束'
+    let version: StoredVersion | undefined
+    if (!last) {
+      version = await appendVersion(store, skillId, {
+        files,
+        contents: input.contents,
+        origin: 'session',
+        note: `${closePrefix}：首次记录整目录快照（${descriptor}）；${summarizeTreeDelta([], files)}`,
+        at: input.at,
+        existing: versions
+      })
+    } else if (last.treeHash !== treeHash) {
+      const lastSkill = last.files.find((file) => file.path === 'SKILL.md')
+      const contentChanged = Boolean(lastSkill && skillFile && lastSkill.hash !== skillFile.hash)
+      const note = `${
+        contentChanged
+          ? `${closePrefix}：检测到外部修改`
+          : `${closePrefix}：SKILL.md 未变`
+      }（${descriptor}）；${summarizeTreeDelta(last.files, files)}`
+      version = await appendVersion(store, skillId, {
+        files,
+        contents: input.contents,
+        origin: 'session',
+        note,
+        at: input.at,
+        existing: versions
+      })
+    }
+    await clearStoredSession(store, skillId)
+    if (version) return { kind: 'session-recorded', version, versions: [...versions, version] }
+    return { kind: 'unchanged', versions }
+  }
+
   if (!last) {
     const version = await appendVersion(store, skillId, {
       files,
@@ -203,19 +465,41 @@ export async function syncHistory(
   }
   if (last.treeHash === treeHash) return { kind: 'unchanged', versions }
 
-  const lastSkill = last.files.find((file) => file.path === 'SKILL.md')
-  const skillFile = files.find((file) => file.path === 'SKILL.md')
-  const contentChanged = Boolean(lastSkill && skillFile && lastSkill.hash !== skillFile.hash)
-  const note = `${contentChanged ? '检测到外部修改' : 'SKILL.md 未变'}；${summarizeTreeDelta(last.files, files)}`
+  // Undeclared direct writes (bash/external programs/unhooked tools): auto-record clearly, and
+  // merge consecutive changes into the newest auto-write version within the debounce window.
+  const delta = summarizeTreeDelta(last.files, files)
+  const autoNote = `直写自动记录：检测到未声明直写（无 .skill-edit.json，可能来自 bash/外部程序）；${delta}`
+  const debounceMs = autoWriteDebounceMs()
+  if (
+    debounceMs > 0 &&
+    last.origin === 'auto-write' &&
+    input.at >= last.at &&
+    input.at - last.at <= debounceMs
+  ) {
+    await storeBlobsForFiles(store.blobs, files, input.contents)
+    const updated: StoredVersion = {
+      ...last,
+      at: input.at,
+      hash: skillFile?.hash ?? last.hash,
+      size: skillFile?.size ?? last.size,
+      treeHash,
+      fileCount: files.length,
+      files,
+      note: `${autoNote}（已自动合并连续改动）`
+    }
+    const nextVersions = [...versions.slice(0, -1), updated]
+    await store.set(versionStorageKey(skillId, updated.id), updated)
+    return { kind: 'auto-merged', version: updated, versions: nextVersions }
+  }
   const version = await appendVersion(store, skillId, {
     files,
     contents: input.contents,
-    origin: 'external',
-    note,
+    origin: 'auto-write',
+    note: autoNote,
     at: input.at,
     existing: versions
   })
-  return { kind: 'external', version, versions: [...versions, version] }
+  return { kind: 'auto-recorded', version, versions: [...versions, version] }
 }
 
 export type CommitPublishInput = {

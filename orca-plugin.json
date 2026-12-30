@@ -1,9 +1,10 @@
 {
   "manifestVersion": 2,
-  "id": "skill-panel",
-  "name": "Skill Panel",
-  "version": "0.6.0",
-  "description": "技能管理可视化面板：所有写操作统一走待发布提案（差异预览+风险检查+确认发布）；整目录版本快照与回退（含脚本/资源/二进制、文件级 diff）；停用移动到独立 skills-disabled 目录并兼容旧停用文件；跨 bot 共享检测与技能关联关系图。",
+  "id": "magic-skills",
+  "name": "魔法技能",
+  "version": "1.0.0",
+  "description": "技能管理可视化面板：以确认弹窗后直接执行的方式编辑、新建、导入（本地目录/ZIP）、共享、回退与恢复技能，支持启停/删除、整目录版本快照与文件级差异、跨 bot 共享检测和技能关系图；自动记录修改会话与直写变更，并兼容旧版待发布提案。",
+  "license": "MIT",
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -13,11 +14,22 @@
   "contributes": {
     "panels": [
       {
-        "id": "orca-skill-panel",
-        "title": "技能面板",
+        "id": "magic-skills-panel",
+        "title": "魔法技能",
         "icon": "blocks",
         "entry": "src/panel.tsx",
         "ui": "components"
+      }
+    ],
+    "hooks": [
+      {
+        "event": "agent.tool.before"
+      },
+      {
+        "event": "agent.tool.after"
+      },
+      {
+        "event": "editor.save.before"
       }
     ]
   },

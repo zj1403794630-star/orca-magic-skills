@@ -2,12 +2,17 @@
 // Refresh/detail answers carry only lightweight summaries; contents, file lists, versions,
 // diffs and proposal previews are fetched lazily in bounded pages.
 import type {
+  CheckpointPage,
   CreateProposalInput,
   DiffRequest,
   DiffResponse,
+  DirectOperationInput,
   FileContentChunk,
   ImportInspection,
   ImportSourceKindInput,
+  AutoPolicySettings,
+  MigrationStatus,
+  OperationExecuteResult,
   PendingDiffPage,
   PickPathResult,
   ProposalKind,
@@ -42,6 +47,33 @@ declare module 'orca' {
     'skills.pendingDiff': {
       input: { id: string; fileOffset?: number; fileLimit?: number }
       output: PendingDiffPage
+    }
+    /** One bounded page of the open edit session's checkpoint (metadata, manifest, SKILL.md preview). */
+    'session.checkpoint': {
+      input: { id: string; fileOffset?: number; fileLimit?: number }
+      output: CheckpointPage
+    }
+    /** Directly enables or disables a skill (moves its directory / restores legacy file) and records a version. */
+    'skills.setEnabled': {
+      input: { id: string; enabled: boolean }
+      output: {
+        id: string
+        enabled: boolean
+        versionId?: string
+        backupVersionId?: string
+        message: string
+      }
+    }
+    /** Directly moves a skill directory into its root's `.trash` and records a delete version. */
+    'skills.delete': {
+      input: { id: string }
+      output: {
+        id: string
+        trashId: string
+        versionId?: string
+        backupVersionId?: string
+        message: string
+      }
     }
     /** Validates a local skill dir / zip and returns a bounded import preview (nothing is stored). */
     'import.inspect': {
@@ -97,6 +129,29 @@ declare module 'orca' {
       output: { version: VersionSummary }
     }
     'history.recordCurrent': { input: { id: string; note: string }; output: { version: VersionSummary } }
+    /** Current auto-session idle / auto-write debounce policy (effective + configured + env override). */
+    'autoPolicy.get': { output: AutoPolicySettings }
+    /** Updates stored auto policy minutes (0 disables) and applies immediately. */
+    'autoPolicy.update': {
+      input: { autoSessionIdleMinutes?: number; autoWriteDebounceMinutes?: number }
+      output: AutoPolicySettings
+    }
+    /** Detects legacy plugin storage or the old global skills directory for first-run guidance. */
+    'migration.status': { output: MigrationStatus }
+    /** Prepares a direct operation preview (summary + first page + diff/content) without storing a proposal. */
+    'operation.prepare': { input: DirectOperationInput; output: ProposalPreviewPage }
+    /** One bounded page of a prepared direct operation's preview. */
+    'operation.preview': {
+      input: { token: string; fileOffset?: number; fileLimit?: number }
+      output: ProposalPreviewPage
+    }
+    /** Re-validates and directly executes a prepared operation (writes disk / records version). */
+    'operation.execute': {
+      input: { token: string; note?: string }
+      output: OperationExecuteResult
+    }
+    /** Releases a prepared operation preview (cancel); nothing on disk/storage changes. */
+    'operation.discard': { input: { token: string }; output: { id: string } }
   }
 
   interface PluginPanelEvents {

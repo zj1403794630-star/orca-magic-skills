@@ -1,3 +1,6 @@
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
 import { assert, test } from 'orca/testing'
 import type { StoredDraft, TreeSnapshot } from '../types'
 import { MemoryStore, makeTextSnapshot } from '../test-fixtures'
@@ -11,10 +14,19 @@ import {
   findActiveVersionId,
   loadStoredVersions,
   loadVersionSnapshot,
+  migrateLegacyVersionKeys,
   recordCurrentVersion,
-  syncHistory
+  syncHistory,
+  versionIndexStorageKey,
+  versionStorageKey,
+  versionsStorageKey
 } from './history'
-import { sha256Bytes, sha256Text } from './text'
+import {
+  loadSessionCheckpointFiles,
+  loadStoredSession,
+  parseSessionMarkerText
+} from './session'
+import { byteLength, sha256Bytes, sha256Text } from './text'
 import { computeTreeHash } from './tree'
 
 const S1 = '---\nname: demo\ndescription: 演示\n---\n\n# demo\n\nv1\n'
@@ -51,7 +63,7 @@ function draftFor(base: TreeSnapshot, content: string, note = ''): StoredDraft {
 
 const codeOf = (error: unknown) => (error as { code?: string }).code
 
-test('syncHistory baselines the whole directory, then records external tree changes', async () => {
+test('syncHistory baselines once, auto-records undeclared writes, and records one version per explicit session', async () => {
   const store = new MemoryStore()
   const first = tree1()
   const baseline = await syncHistory(store, 'global/demo', {
@@ -82,39 +94,292 @@ test('syncHistory baselines the whole directory, then records external tree chan
   assert.equal(same.kind, 'unchanged')
   assert.equal(same.versions.length, 1)
 
-  // Script modified, notes changed, one file added: SKILL.md itself is unchanged.
+  // Script modified, notes changed, one file added without a session marker: auto-recorded.
   const second = tree2()
-  const external = await syncHistory(store, 'global/demo', {
+  const undeclared = await syncHistory(store, 'global/demo', {
     files: second.files,
     treeHash: second.treeHash,
     contents: second.contents,
     at: 3000
   })
-  assert.equal(external.kind, 'external')
-  assert.equal(external.version?.origin, 'external')
-  assert.match(external.version?.note ?? '', /SKILL\.md 未变/)
-  assert.match(external.version?.note ?? '', /文件变化：新增 1、修改 2、删除 0/)
-  assert.equal(external.version?.fileCount, 4)
-  const secondLoaded = await loadVersionSnapshot(store, 'global/demo', external.version!.id)
-  const changedScript = secondLoaded.version.files.find((file) => file.path === 'scripts/run.sh')!
-  assert.equal(secondLoaded.snapshot.contents[changedScript.hash]?.data, 'echo v2\n')
+  assert.equal(undeclared.kind, 'auto-recorded')
+  assert.equal(undeclared.version?.origin, 'auto-write')
+  assert.match(undeclared.version?.note ?? '', /直写自动记录/)
+  assert.match(undeclared.version?.note ?? '', /文件变化：新增 1、修改 2、删除 0/)
+  assert.equal(undeclared.versions.length, 2)
 
-  // SKILL.md changes too: the note names the content change.
+  // Explicit session opens: checkpoint only, still no version.
+  const opened = await syncHistory(store, 'global/demo', {
+    files: second.files,
+    treeHash: second.treeHash,
+    contents: second.contents,
+    at: 3100,
+    marker: { present: true, author: 'bot', note: '改写脚本', mtimeMs: 3000 }
+  })
+  assert.equal(opened.kind, 'session-open')
+  assert.equal(opened.versions.length, 2)
+  assert.equal(opened.session?.open, true)
+  assert.equal(opened.session?.author, 'bot')
+  assert.equal(opened.session?.note, '改写脚本')
+  assert.equal(opened.session?.startedAt, 3000)
+  assert.equal(opened.session?.updatedAt, 3100)
+  assert.equal(opened.session?.checkpoint?.treeHash, second.treeHash)
+  assert.equal(opened.session?.checkpoint?.fileCount, 4)
+  const checkpointFiles = await loadSessionCheckpointFiles(store, opened.session!.checkpoint!)
+  assert.deepEqual(
+    checkpointFiles.map((file) => file.path),
+    ['SKILL.md', 'assets/new.txt', 'notes/guide.md', 'scripts/run.sh']
+  )
+
+  // SKILL.md changes too while the session stays open: still one checkpoint, no versions.
   const third = makeTextSnapshot({
     'SKILL.md': S2,
     'scripts/run.sh': 'echo v2\n',
     'notes/guide.md': '# guide v2\n',
     'assets/new.txt': 'added later\n'
   })
-  const contentChange = await syncHistory(store, 'global/demo', {
+  const stillOpen = await syncHistory(store, 'global/demo', {
     files: third.files,
     treeHash: third.treeHash,
     contents: third.contents,
-    at: 4000
+    at: 4000,
+    marker: { present: true, author: 'bot', note: '改写脚本', mtimeMs: 3000 }
   })
-  assert.match(contentChange.version?.note ?? '', /检测到外部修改/)
-  assert.match(contentChange.version?.note ?? '', /文件变化：新增 0、修改 1、删除 0/)
-  assert.equal(contentChange.versions.length, 3)
+  assert.equal(stillOpen.kind, 'session-open')
+  assert.equal(stillOpen.versions.length, 2)
+  assert.equal(stillOpen.session?.startedAt, 3000)
+  assert.equal(stillOpen.session?.updatedAt, 4000)
+  assert.equal(stillOpen.session?.checkpoint?.treeHash, third.treeHash)
+  assert.equal((await loadStoredSession(store, 'global/demo'))?.checkpoint?.treeHash, third.treeHash)
+
+  // Marker removed: exactly one session version with session info and net delta.
+  const ended = await syncHistory(store, 'global/demo', {
+    files: third.files,
+    treeHash: third.treeHash,
+    contents: third.contents,
+    at: 5000,
+    marker: { present: false, mtimeMs: 0 }
+  })
+  assert.equal(ended.kind, 'session-recorded')
+  assert.equal(ended.versions.length, 3)
+  assert.equal(ended.session, undefined)
+  assert.equal(ended.version?.origin, 'session')
+  assert.match(ended.version?.note ?? '', /会话结束：检测到外部修改/)
+  assert.match(ended.version?.note ?? '', /作者：bot/)
+  assert.match(ended.version?.note ?? '', /说明：改写脚本/)
+  assert.match(ended.version?.note ?? '', /文件变化：新增 0、修改 1、删除 0/)
+  assert.equal(ended.version?.fileCount, 4)
+  assert.equal(await loadStoredSession(store, 'global/demo'), null)
+  const secondLoaded = await loadVersionSnapshot(store, 'global/demo', ended.version!.id)
+  const changedScript = secondLoaded.version.files.find((file) => file.path === 'scripts/run.sh')!
+  assert.equal(secondLoaded.snapshot.contents[changedScript.hash]?.data, 'echo v2\n')
+  assert.equal(secondLoaded.snapshot.contents[secondLoaded.version.hash]?.data, S2)
+
+  // Another undeclared change afterwards is also auto-recorded (new batch, last version is session).
+  const fourth = makeTextSnapshot({
+    'SKILL.md': S3,
+    'scripts/run.sh': 'echo v2\n',
+    'notes/guide.md': '# guide v2\n',
+    'assets/new.txt': 'added later\n'
+  })
+  const undeclaredAgain = await syncHistory(store, 'global/demo', {
+    files: fourth.files,
+    treeHash: fourth.treeHash,
+    contents: fourth.contents,
+    at: 6000
+  })
+  assert.equal(undeclaredAgain.kind, 'auto-recorded')
+  assert.equal(undeclaredAgain.version?.origin, 'auto-write')
+  assert.equal(undeclaredAgain.versions.length, 4)
+
+  // A session that ends with no net change versus the newest version records no version.
+  await syncHistory(store, 'global/demo', {
+    files: fourth.files,
+    treeHash: fourth.treeHash,
+    contents: fourth.contents,
+    at: 7000,
+    marker: { present: true, mtimeMs: 7000 }
+  })
+  const noChangeEnd = await syncHistory(store, 'global/demo', {
+    files: fourth.files,
+    treeHash: fourth.treeHash,
+    contents: fourth.contents,
+    at: 8000,
+    marker: { present: false, mtimeMs: 0 }
+  })
+  assert.equal(noChangeEnd.kind, 'unchanged')
+  assert.equal(noChangeEnd.versions.length, 4)
+  assert.equal(await loadStoredSession(store, 'global/demo'), null)
+
+  // A brand-new skill first seen with a marker gets no baseline; session end records its first version.
+  const fresh = tree1()
+  const freshOpen = await syncHistory(store, 'global/brand-new', {
+    files: fresh.files,
+    treeHash: fresh.treeHash,
+    contents: fresh.contents,
+    at: 9000,
+    marker: { present: true, note: '新技能草稿', mtimeMs: 9000 }
+  })
+  assert.equal(freshOpen.kind, 'session-open')
+  assert.equal(freshOpen.versions.length, 0)
+  assert.ok((await loadStoredSession(store, 'global/brand-new'))?.checkpoint)
+  const freshEnd = await syncHistory(store, 'global/brand-new', {
+    files: fresh.files,
+    treeHash: fresh.treeHash,
+    contents: fresh.contents,
+    at: 9500,
+    marker: { present: false, mtimeMs: 0 }
+  })
+  assert.equal(freshEnd.kind, 'session-recorded')
+  assert.equal(freshEnd.versions.length, 1)
+  assert.equal(freshEnd.version?.origin, 'session')
+  assert.match(freshEnd.version?.note ?? '', /首次记录整目录快照/)
+  assert.match(freshEnd.version?.note ?? '', /说明：新技能草稿/)
+  assert.match(freshEnd.version?.note ?? '', /文件变化：新增 3、修改 0、删除 0/)
+
+  // Marker JSON parsing is tolerant: empty / broken JSON still opens a session with defaults.
+  assert.deepEqual(parseSessionMarkerText(''), {})
+  assert.deepEqual(parseSessionMarkerText('{not-json'), {})
+  assert.deepEqual(parseSessionMarkerText('[]'), {})
+  assert.deepEqual(parseSessionMarkerText('{"author":"  bot  ","note":"改脚本"}'), {
+    author: 'bot',
+    note: '改脚本'
+  })
+  assert.deepEqual(parseSessionMarkerText('{"author":"auto","note":"自动开启","auto":true}'), {
+    author: 'auto',
+    note: '自动开启',
+    auto: true
+  })
+})
+
+test('auto sessions close after idle window and undeclared direct writes debounce-merge', async () => {
+  const store = new MemoryStore()
+  const first = tree1()
+  const baseline = await syncHistory(store, 'global/demo', {
+    files: first.files,
+    treeHash: first.treeHash,
+    contents: first.contents,
+    at: 1000
+  })
+  assert.equal(baseline.kind, 'baseline')
+
+  // Auto-opened marker: while the idle window has not elapsed it only updates the checkpoint.
+  const second = tree2()
+  const autoOpen = await syncHistory(store, 'global/demo', {
+    files: second.files,
+    treeHash: second.treeHash,
+    contents: second.contents,
+    at: 2000,
+    marker: { present: true, auto: true, author: '开发主管（bot-1）', note: '自动开启', mtimeMs: 2000 }
+  })
+  assert.equal(autoOpen.kind, 'session-open')
+  assert.equal(autoOpen.session?.auto, true)
+  assert.equal(autoOpen.versions.length, 1)
+  const stillAutoOpen = await syncHistory(store, 'global/demo', {
+    files: second.files,
+    treeHash: second.treeHash,
+    contents: second.contents,
+    at: 2000 + 60_000,
+    marker: { present: true, auto: true, author: '开发主管（bot-1）', note: '自动开启', mtimeMs: 2000 }
+  })
+  assert.equal(stillAutoOpen.kind, 'session-open')
+  assert.equal(stillAutoOpen.versions.length, 1)
+
+  const markerDir = path.join(os.tmpdir(), 'magic-skills-history-auto-' + Date.now().toString(36))
+  fs.mkdirSync(markerDir, { recursive: true })
+  try {
+    const autoMarker = path.join(markerDir, '.skill-edit.json')
+    fs.writeFileSync(
+      autoMarker,
+      JSON.stringify({ author: '开发主管（bot-1）', note: '自动开启', auto: true })
+    )
+    // Manual marker without auto: never auto-closed even when old.
+    fs.utimesSync(autoMarker, new Date(2000), new Date(2000))
+    const manualOld = await syncHistory(store, 'global/demo', {
+      files: second.files,
+      treeHash: second.treeHash,
+      contents: second.contents,
+      at: 2000 + 3600_000,
+      marker: { present: true, author: 'bot', note: '手工会话', mtimeMs: 2000 },
+      dirPath: markerDir
+    })
+    assert.equal(manualOld.kind, 'session-open')
+    assert.equal(manualOld.session?.auto, undefined)
+    assert.equal(manualOld.versions.length, 1)
+
+    // Auto marker idle past the 15-minute window closes and records exactly one session version.
+    const autoClosed = await syncHistory(store, 'global/demo', {
+      files: second.files,
+      treeHash: second.treeHash,
+      contents: second.contents,
+      at: 2000 + 3600_000,
+      marker: { present: true, auto: true, author: '开发主管（bot-1）', note: '自动开启', mtimeMs: 2000 },
+      dirPath: markerDir
+    })
+    assert.equal(autoClosed.kind, 'auto-session-recorded')
+    assert.equal(autoClosed.versions.length, 2)
+    assert.equal(autoClosed.version?.origin, 'session')
+    assert.match(autoClosed.version?.note ?? '', /自动会话收尾（空闲 15 分钟，作者：开发主管（bot-1）/)
+    assert.match(autoClosed.version?.note ?? '', /文件变化：新增 1、修改 2、删除 0/)
+    assert.equal(fs.existsSync(autoMarker), false)
+    assert.equal(await loadStoredSession(store, 'global/demo'), null)
+  } finally {
+    fs.rmSync(markerDir, { recursive: true, force: true })
+  }
+
+  // Undeclared direct writes auto-record and consecutive changes within 5 minutes merge into one version.
+  const store2 = new MemoryStore()
+  const base = await syncHistory(store2, 'global/debounce', {
+    files: first.files,
+    treeHash: first.treeHash,
+    contents: first.contents,
+    at: 1000
+  })
+  assert.equal(base.kind, 'baseline')
+  const rec1 = await syncHistory(store2, 'global/debounce', {
+    files: second.files,
+    treeHash: second.treeHash,
+    contents: second.contents,
+    at: 2000
+  })
+  assert.equal(rec1.kind, 'auto-recorded')
+  assert.equal(rec1.version?.origin, 'auto-write')
+  assert.equal(rec1.versions.length, 2)
+  const third = makeTextSnapshot({
+    'SKILL.md': S2,
+    'scripts/run.sh': 'echo v2\n',
+    'notes/guide.md': '# guide v2\n',
+    'assets/new.txt': 'added later\n'
+  })
+  const merged = await syncHistory(store2, 'global/debounce', {
+    files: third.files,
+    treeHash: third.treeHash,
+    contents: third.contents,
+    at: 2000 + 60_000
+  })
+  assert.equal(merged.kind, 'auto-merged')
+  assert.equal(merged.versions.length, 2)
+  assert.equal(merged.version?.id, rec1.version?.id)
+  assert.equal(merged.version?.at, 2000 + 60_000)
+  assert.equal(merged.version?.treeHash, third.treeHash)
+  assert.match(merged.version?.note ?? '', /已自动合并连续改动/)
+  const mergedLoaded = await loadVersionSnapshot(store2, 'global/debounce', merged.version!.id)
+  assert.equal(mergedLoaded.snapshot.contents[mergedLoaded.version.hash]?.data, S2)
+  const fourth = makeTextSnapshot({
+    'SKILL.md': S3,
+    'scripts/run.sh': 'echo v2\n',
+    'notes/guide.md': '# guide v2\n',
+    'assets/new.txt': 'added later\n'
+  })
+  const afterGap = await syncHistory(store2, 'global/debounce', {
+    files: fourth.files,
+    treeHash: fourth.treeHash,
+    contents: fourth.contents,
+    at: 2000 + 60_000 + 5 * 60_000 + 1
+  })
+  assert.equal(afterGap.kind, 'auto-recorded')
+  assert.equal(afterGap.versions.length, 3)
+  assert.notEqual(afterGap.version?.id, rec1.version?.id)
 })
 
 test('whole-tree snapshots keep binary files and report missing blobs', async () => {
@@ -311,14 +576,22 @@ test('commitRollback restores the whole tree (added, modified and removed files)
     contents: v1.contents,
     at: 1000
   })
+  await syncHistory(store, 'global/demo', {
+    files: v2.files,
+    treeHash: v2.treeHash,
+    contents: v2.contents,
+    at: 2000,
+    marker: { present: true, author: 'bot', note: 'v2', mtimeMs: 2000 }
+  })
   const second = await syncHistory(store, 'global/demo', {
     files: v2.files,
     treeHash: v2.treeHash,
     contents: v2.contents,
-    at: 2000
+    at: 2100,
+    marker: { present: false, mtimeMs: 0 }
   })
   const [firstVersion, secondVersion] = await loadStoredVersions(store, 'global/demo')
-  assert.equal(second.kind, 'external')
+  assert.equal(second.kind, 'session-recorded')
 
   // Live tree has extra files and modified content that are not recorded yet.
   const current = makeTextSnapshot({
@@ -365,7 +638,7 @@ test('commitRollback restores the whole tree (added, modified and removed files)
   const all = await loadStoredVersions(store, 'global/demo')
   assert.deepEqual(
     all.map((version) => version.origin),
-    ['baseline', 'external', 'backup', 'rollback']
+    ['baseline', 'session', 'backup', 'rollback']
   )
   assert.equal(all[all.length - 1].treeHash, v1.treeHash)
   assert.equal(secondVersion.treeHash, v2.treeHash)
@@ -450,4 +723,124 @@ test('findActiveVersionId distinguishes versions with the same SKILL.md but diff
   assert.equal(findActiveVersionId([v1, v2], v1.treeHash), 'v1')
   assert.equal(findActiveVersionId([v1, v2], v2.treeHash), 'v2')
   assert.equal(findActiveVersionId([v1, v2], 'other-tree'), null)
+})
+
+test('versions use per-version keys with legacy aggregate migration and bounded per-value size', async () => {
+  // Build a legacy aggregate value (old `sp.versions.<id>` array) and verify first-read migration.
+  const temp = new MemoryStore()
+  const first = tree1()
+  const v1 = await appendVersion(temp, 'global/legacy-skill', {
+    files: first.files,
+    contents: first.contents,
+    origin: 'baseline',
+    note: 'v1',
+    at: 1000
+  })
+  const second = tree2()
+  const v2 = await appendVersion(temp, 'global/legacy-skill', {
+    files: second.files,
+    contents: second.contents,
+    origin: 'manual',
+    note: 'v2',
+    at: 2000,
+    existing: [v1]
+  })
+  const legacyKey = versionsStorageKey('global/legacy-skill')
+  const legacyStore = new MemoryStore({ [legacyKey]: [v1, v2] })
+  const migrated = await loadStoredVersions(legacyStore, 'global/legacy-skill')
+  assert.deepEqual(migrated.map((version) => version.id), [v1.id, v2.id])
+  assert.equal(migrated[0].treeHash, first.treeHash)
+  assert.equal(migrated[1].treeHash, second.treeHash)
+  assert.equal(await legacyStore.get(legacyKey), null)
+  assert.deepEqual(await legacyStore.get(versionIndexStorageKey('global/legacy-skill')), [
+    v1.id,
+    v2.id
+  ])
+  const migratedEntry = await legacyStore.get(versionStorageKey('global/legacy-skill', v2.id))
+  assert.equal((migratedEntry as { id?: string } | null)?.id, v2.id)
+
+  // Appending uses a new per-version key and only grows the small index.
+  const third = makeTextSnapshot({
+    'SKILL.md': S3,
+    'scripts/run.sh': 'echo v3\n',
+    'notes/guide.md': '# guide v3\n',
+    'assets/new.txt': 'third\n'
+  })
+  const v3 = await appendVersion(legacyStore, 'global/legacy-skill', {
+    files: third.files,
+    contents: third.contents,
+    origin: 'manual',
+    note: 'v3',
+    at: 3000
+  })
+  assert.deepEqual(await legacyStore.get(versionIndexStorageKey('global/legacy-skill')), [
+    v1.id,
+    v2.id,
+    v3.id
+  ])
+  assert.equal((await legacyStore.get(versionStorageKey('global/legacy-skill', v3.id))) !== null, true)
+
+  // Annotating rewrites only that version entry, not an aggregate array.
+  await annotateVersion(legacyStore, 'global/legacy-skill', v1.id, '改说明')
+  const reloaded = await loadStoredVersions(legacyStore, 'global/legacy-skill')
+  assert.equal(reloaded[0].note, '改说明')
+  assert.equal(reloaded.length, 3)
+
+  // Multi-version large manifest: each per-version storage value stays below 262144 bytes even
+  // when the aggregate total would exceed the limit.
+  const bigStore = new MemoryStore()
+  const skillText = S1
+  const hash = sha256Text(skillText)
+  const size = byteLength(skillText)
+  const contents = { [hash]: { encoding: 'utf8' as const, data: skillText } }
+  const bigFiles = [
+    { path: 'SKILL.md', hash, size, encoding: 'utf8' as const },
+    ...Array.from({ length: 399 }, (_, i) => ({
+      path: `files/f-${String(i).padStart(3, '0')}.txt`,
+      hash,
+      size,
+      encoding: 'utf8' as const
+    }))
+  ]
+  for (let i = 0; i < 12; i++) {
+    await appendVersion(bigStore, 'global/big-versions', {
+      files: bigFiles,
+      contents,
+      origin: 'auto-write',
+      note: `batch ${i}`,
+      at: 1000 + i
+    })
+  }
+  const snapshot = bigStore.snapshot()
+  const encoder = new TextEncoder()
+  let totalVersionBytes = 0
+  let maxVersionBytes = 0
+  for (const [key, value] of Object.entries(snapshot)) {
+    assert.equal(key.startsWith('sp.versions.'), false, `legacy aggregate key must be unused: ${key}`)
+    if (key.startsWith('sp.version.')) {
+      const bytes = encoder.encode(JSON.stringify(value)).length
+      totalVersionBytes += bytes
+      maxVersionBytes = Math.max(maxVersionBytes, bytes)
+      assert.ok(bytes < 262_144, `version entry ${key} bytes ${bytes}`)
+    }
+    if (key.startsWith('sp.versionIndex.')) {
+      const bytes = encoder.encode(JSON.stringify(value)).length
+      assert.ok(bytes < 262_144)
+    }
+  }
+  assert.ok(totalVersionBytes > 262_144)
+  assert.ok(maxVersionBytes < 262_144)
+  assert.equal((await loadStoredVersions(bigStore, 'global/big-versions')).length, 12)
+
+  // Startup sweep migrates orphan legacy keys (e.g. a skill currently in trash) too.
+  const orphanStore = new MemoryStore({
+    [versionsStorageKey('bot/bot/trashed-skill')]: [v1]
+  })
+  await migrateLegacyVersionKeys(orphanStore, orphanStore.keys())
+  assert.equal(await orphanStore.get(versionsStorageKey('bot/bot/trashed-skill')), null)
+  assert.deepEqual(await orphanStore.get(versionIndexStorageKey('bot/bot/trashed-skill')), [v1.id])
+  assert.equal(
+    (await orphanStore.get(versionStorageKey('bot/bot/trashed-skill', v1.id))) !== null,
+    true
+  )
 })

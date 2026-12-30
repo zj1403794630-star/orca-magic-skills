@@ -1,16 +1,21 @@
-// Unified pending-change proposals. Every write to a skill directory (edit, create, share,
-// disable, enable, delete, rollback, restore) is first stored as a proposal with a preview
-// (file-level diff, risk check, validity) and only touches the active directory when published.
+// Unified pending-change proposals. Proposal-backed writes (edit, create, import, share,
+// rollback, restore; legacy disable/enable/delete kept for existing stored proposals) are first
+// stored as a proposal with a preview (file-level diff, risk check, validity) and only touch
+// the active directory when published. The panel now toggles enable/disable and deletes
+// directly through fsops, so new proposals of those kinds are no longer created by the UI.
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import type {
   CreateProposalInput,
   DiffResult,
+  DirectOperationInput,
+  DirectOperationKind,
   Proposal,
   ProposalKind,
   ProposalListItem,
   ProposalPreviewPage,
   ProposalPreviewSummary,
+  OperationExecuteResult,
   RiskIssue,
   RootConfig,
   TreeFile
@@ -31,6 +36,8 @@ import {
   type FileChangePageResult
 } from './diffPage'
 import {
+  abandonSkillSession,
+  commitSkillSession,
   createSkillWithVersion,
   deleteSkill,
   disableSkill,
@@ -39,6 +46,7 @@ import {
   publishEditForSkill,
   publishImportSkill,
   resolveSkill,
+  restoreSessionCheckpoint,
   restoreTrash,
   rollbackSkill,
   shareSkill,
@@ -62,6 +70,11 @@ import {
   type ScanResult,
   type ScannedSkill
 } from './scanner'
+import {
+  loadSessionCheckpointSnapshot,
+  loadStoredSession,
+  sessionDescriptor
+} from './session'
 import { normalizeSkillName } from './sharing'
 import type { StoreLike } from './store'
 import { byteLength, normalizeNewlines, serializeSkillFile, sha256Text } from './text'
@@ -78,7 +91,10 @@ const PROPOSAL_KINDS: ProposalKind[] = [
   'enable',
   'delete',
   'rollback',
-  'restore'
+  'restore',
+  'session-commit',
+  'session-abandon',
+  'checkpoint-restore'
 ]
 
 function isProposal(value: unknown): value is Proposal {
@@ -107,8 +123,8 @@ function lstatSafe(target: string): fs.Stats | null {
   }
 }
 
-function makeProposalId(now: number, existing: Set<string>): string {
-  const base = `p-${Math.max(0, Math.floor(now)).toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+function makeProposalId(now: number, existing: Set<string>, prefix = 'p'): string {
+  const base = `${prefix}-${Math.max(0, Math.floor(now)).toString(36)}-${Math.random().toString(36).slice(2, 8)}`
   let id = base
   let suffix = 1
   while (existing.has(id)) {
@@ -163,42 +179,48 @@ function proposalDedupeKey(proposal: Proposal): string {
       return `rollback:${proposal.skillId}:${proposal.versionId}`
     case 'restore':
       return `restore:${proposal.trashId}`
+    case 'session-commit':
+    case 'session-abandon':
+      return `${proposal.kind}:${proposal.skillId}`
+    case 'checkpoint-restore':
+      return `checkpoint-restore:${proposal.skillId}:${proposal.checkpoint.filesHash}`
   }
 }
 
-/** Creates a pending proposal (stored only in plugin storage; nothing on disk changes yet). */
-export async function createProposal(
+async function buildProposalDraft(
   config: RootConfig,
   store: StoreLike,
   input: CreateProposalInput,
-  now: number
+  now: number,
+  id: string,
+  lenient: boolean
 ): Promise<Proposal> {
-  const list = await loadProposals(store)
   const note = (input.note ?? '').trim()
-  const id = makeProposalId(now, new Set(list.map((item) => item.id)))
   let proposal: Proposal
 
   if (input.kind === 'edit') {
     const skill = resolveSkill(config, input.skillId)
-    if (input.baseTreeHash !== skill.treeHash || input.baseHash !== skill.hash) {
-      throw new SkillPanelError(
-        'conflict',
-        '生效目录在查看后已被外部修改（SKILL.md 或资源文件），请刷新并重新打开编辑后再生成草稿。'
-      )
-    }
     const content = normalizeNewlines(input.content)
-    if (content.trim() === '') {
-      throw new SkillPanelError('invalid_params', 'SKILL.md 内容不能为空。')
-    }
-    const errors = blockingIssues(analyzeSkillContent(content, { dirName: skill.dirName }))
-    if (errors.length > 0) {
-      throw new SkillPanelError(
-        'invalid_params',
-        `内容未通过风险检查：${errors.map((issue) => issue.message).join('；')}`
-      )
-    }
-    if (sha256Text(content) === skill.hash) {
-      throw new SkillPanelError('invalid_params', '草稿内容与当前生效内容相同，无需保存。')
+    if (!lenient) {
+      if (input.baseTreeHash !== skill.treeHash || input.baseHash !== skill.hash) {
+        throw new SkillPanelError(
+          'conflict',
+          '生效目录在查看后已被外部修改（SKILL.md 或资源文件），请刷新并重新打开编辑后再生成草稿。'
+        )
+      }
+      if (content.trim() === '') {
+        throw new SkillPanelError('invalid_params', 'SKILL.md 内容不能为空。')
+      }
+      const errors = blockingIssues(analyzeSkillContent(content, { dirName: skill.dirName }))
+      if (errors.length > 0) {
+        throw new SkillPanelError(
+          'invalid_params',
+          `内容未通过风险检查：${errors.map((issue) => issue.message).join('；')}`
+        )
+      }
+      if (sha256Text(content) === skill.hash) {
+        throw new SkillPanelError('invalid_params', '草稿内容与当前生效内容相同，无需保存。')
+      }
     }
     proposal = {
       id,
@@ -212,10 +234,12 @@ export async function createProposal(
     }
   } else if (input.kind === 'create') {
     const dirName = validateDirName(input.dirName)
-    const root = botRootFor(config, input.scope, input.botId)
-    const targetPath = path.join(root, dirName)
-    if (lstatSafe(targetPath)) {
-      throw new SkillPanelError('conflict', `目标位置已存在同名目录：${targetPath}`)
+    if (!lenient) {
+      const root = botRootFor(config, input.scope, input.botId)
+      const targetPath = path.join(root, dirName)
+      if (lstatSafe(targetPath)) {
+        throw new SkillPanelError('conflict', `目标位置已存在同名目录：${targetPath}`)
+      }
     }
     proposal = {
       id,
@@ -234,10 +258,14 @@ export async function createProposal(
     }
   } else if (input.kind === 'import') {
     const source = loadImportSource(input.sourceKind, input.sourcePath)
-    const target = resolveImportTarget(config, input.scope, input.botId)
-    const scan = scanSkills(config)
-    const conflict = findImportTargetConflict(scan, target, source.dirName, source.name)
-    if (conflict) throw new SkillPanelError('conflict', conflict)
+    let resolvedBotId = input.scope === 'bot' ? input.botId : undefined
+    if (!lenient) {
+      const target = resolveImportTarget(config, input.scope, input.botId)
+      const scan = scanSkills(config)
+      const conflict = findImportTargetConflict(scan, target, source.dirName, source.name)
+      if (conflict) throw new SkillPanelError('conflict', conflict)
+      resolvedBotId = input.scope === 'bot' ? target.botId : undefined
+    }
     await storeBlobsForFiles(store.blobs, source.files, source.contents)
     const { manifest, filesHash } = encodeImportManifest(source.files)
     await store.blobs.put(filesHash, { encoding: 'utf8', data: manifest })
@@ -250,7 +278,7 @@ export async function createProposal(
       sourceKind: source.sourceKind,
       sourcePath: source.sourcePath,
       scope: input.scope,
-      botId: input.scope === 'bot' ? target.botId : undefined,
+      botId: input.scope === 'bot' ? resolvedBotId : undefined,
       dirName: source.dirName,
       name: source.name,
       description: source.description,
@@ -264,22 +292,24 @@ export async function createProposal(
       issues: source.issues
     }
   } else if (input.kind === 'share') {
-    const source = resolveSkill(config, input.sourceId)
-    const targetBot = listBots(config).find((bot) => bot.id === input.targetBotId)
-    if (!targetBot) throw new SkillPanelError('not_found', `找不到目标 bot：${input.targetBotId}`)
-    if (source.source === 'bot' && source.botId === targetBot.id) {
-      throw new SkillPanelError('invalid_params', '不能把技能共享给同一个 bot。')
-    }
     if (input.mode !== 'copy' && input.mode !== 'symlink') {
       throw new SkillPanelError('invalid_params', '共享方式只能是「复制」或「软链接」。')
+    }
+    if (!lenient) {
+      const source = resolveSkill(config, input.sourceId)
+      const targetBot = listBots(config).find((bot) => bot.id === input.targetBotId)
+      if (!targetBot) throw new SkillPanelError('not_found', `找不到目标 bot：${input.targetBotId}`)
+      if (source.source === 'bot' && source.botId === targetBot.id) {
+        throw new SkillPanelError('invalid_params', '不能把技能共享给同一个 bot。')
+      }
     }
     proposal = {
       id,
       createdAt: now,
       note,
       kind: 'share',
-      sourceId: source.id,
-      targetBotId: targetBot.id,
+      sourceId: input.sourceId,
+      targetBotId: input.targetBotId,
       mode: input.mode
     }
   } else if (input.kind === 'disable') {
@@ -294,28 +324,84 @@ export async function createProposal(
     const skill = resolveSkill(config, input.skillId)
     proposal = { id, createdAt: now, note, kind: 'delete', skillId: skill.id }
   } else if (input.kind === 'rollback') {
-    const skill = resolveSkill(config, input.skillId)
-    const versions = await loadStoredVersions(store, skill.id)
-    if (!versions.some((version) => version.id === input.versionId)) {
-      throw new SkillPanelError('not_found', `找不到版本 ${input.versionId}`)
+    if (!lenient) {
+      const skill = resolveSkill(config, input.skillId)
+      const versions = await loadStoredVersions(store, skill.id)
+      if (!versions.some((version) => version.id === input.versionId)) {
+        throw new SkillPanelError('not_found', `找不到版本 ${input.versionId}`)
+      }
     }
     proposal = {
       id,
       createdAt: now,
       note,
       kind: 'rollback',
-      skillId: skill.id,
+      skillId: input.skillId,
       versionId: input.versionId
     }
   } else if (input.kind === 'restore') {
     const trash = await loadTrash(store)
     const entry = trash.find((item) => item.trashId === input.trashId)
-    if (!entry) throw new SkillPanelError('not_found', '回收站中找不到该记录。')
-    proposal = { id, createdAt: now, note, kind: 'restore', trashId: entry.trashId, skillId: entry.skillId }
+    if (!entry && !lenient) throw new SkillPanelError('not_found', '回收站中找不到该记录。')
+    proposal = {
+      id,
+      createdAt: now,
+      note,
+      kind: 'restore',
+      trashId: input.trashId,
+      skillId: entry?.skillId ?? ''
+    }
+  } else if (input.kind === 'session-commit' || input.kind === 'session-abandon') {
+    if (!lenient) {
+      const skill = resolveSkill(config, input.skillId)
+      const stored = await loadStoredSession(store, skill.id)
+      if (!skill.sessionMarker.present && !(stored && stored.open)) {
+        throw new SkillPanelError(
+          'invalid_params',
+          '当前没有进行中的修改会话（技能目录内已没有 .skill-edit.json 标记）。'
+        )
+      }
+    }
+    proposal = { id, createdAt: now, note, kind: input.kind, skillId: input.skillId }
+  } else if (input.kind === 'checkpoint-restore') {
+    const stored = await loadStoredSession(store, input.skillId)
+    if (!lenient) {
+      const skill = resolveSkill(config, input.skillId)
+      if (!skill.sessionMarker.present && !(stored && stored.open)) {
+        throw new SkillPanelError(
+          'invalid_params',
+          '当前没有进行中的修改会话（技能目录内已没有 .skill-edit.json 标记）。'
+        )
+      }
+    }
+    if (!stored || !stored.open || !stored.checkpoint) {
+      throw new SkillPanelError('not_found', '没有可恢复的会话检查点，请刷新后重试。')
+    }
+    proposal = {
+      id,
+      createdAt: now,
+      note,
+      kind: 'checkpoint-restore',
+      skillId: input.skillId,
+      checkpoint: stored.checkpoint
+    }
   } else {
     throw new SkillPanelError('invalid_params', '不支持的提案类型。')
   }
 
+  return proposal
+}
+
+/** Creates a pending proposal (stored only in plugin storage; nothing on disk changes yet). */
+export async function createProposal(
+  config: RootConfig,
+  store: StoreLike,
+  input: CreateProposalInput,
+  now: number
+): Promise<Proposal> {
+  const list = await loadProposals(store)
+  const id = makeProposalId(now, new Set(list.map((item) => item.id)))
+  const proposal = await buildProposalDraft(config, store, input, now, id, false)
   const key = proposalDedupeKey(proposal)
   const existingIndex = list.findIndex((item) => proposalDedupeKey(item) === key)
   if (existingIndex >= 0) {
@@ -332,6 +418,37 @@ export async function createProposal(
   }
   await saveProposals(store, [...list, proposal])
   return proposal
+}
+
+const DIRECT_OPERATION_KINDS: ReadonlySet<DirectOperationKind> = new Set([
+  'edit',
+  'create',
+  'import',
+  'share',
+  'rollback',
+  'restore',
+  'session-commit',
+  'session-abandon',
+  'checkpoint-restore'
+])
+
+export function isDirectOperationKind(value: unknown): value is DirectOperationKind {
+  return typeof value === 'string' && DIRECT_OPERATION_KINDS.has(value as DirectOperationKind)
+}
+
+/**
+ * Builds an in-memory operation draft for confirmation-modal direct execution. Unlike
+ * createProposal it does not persist anything in sp.proposals and keeps stale/risk details in
+ * the preview so the confirmation modal can show blockers + a disabled confirm button.
+ */
+export async function prepareDirectOperation(
+  config: RootConfig,
+  store: StoreLike,
+  input: DirectOperationInput,
+  now: number
+): Promise<Proposal> {
+  const id = makeProposalId(now, new Set(), 'op')
+  return buildProposalDraft(config, store, input, now, id, true)
 }
 
 export async function discardProposal(store: StoreLike, id: string): Promise<void> {
@@ -433,7 +550,7 @@ async function loadImportProposalFiles(
   if (!blob || blob.encoding !== 'utf8') {
     throw new SkillPanelError(
       'not_found',
-      '导入提案的源文件快照清单已缺失，请丢弃后重新生成导入提案。'
+      '导入提案的源文件快照清单已缺失，请取消后刷新并重新导入。'
     )
   }
   return parseImportManifest(blob.data)
@@ -451,7 +568,7 @@ async function buildPreviewContext(
       return emptyContext(
         `编辑技能草稿（${proposal.skillId}）`,
         '目标技能当前不存在。',
-        '找不到目标技能（可能已被删除或移动），请丢弃此提案。'
+        '找不到目标技能（可能已被删除或移动），请取消后刷新并重新操作。'
       )
     }
     const content = normalizeNewlines(proposal.content)
@@ -462,15 +579,15 @@ async function buildPreviewContext(
     const same = hash === skill.hash
     const stale = !baseOk || same
     const staleReason = !baseOk
-      ? '生效目录在草稿生成后已变化（SKILL.md 或资源文件被修改），请丢弃后重新编辑生成提案。'
+      ? '生效目录在打开编辑后已变化（SKILL.md 或资源文件被修改），请取消后刷新再编辑。'
       : same
-        ? '草稿内容与当前生效内容相同，无需发布。'
+        ? '内容与当前生效内容相同，无需执行。'
         : undefined
     return {
       summary: summarize({
         title: `编辑技能：${skill.name}（SKILL.md）`,
         description:
-          '修改 SKILL.md；发布前自动快照当前整目录，发布只对新会话生效，运行中的旧会话不受影响。',
+          '修改 SKILL.md；确认后自动快照当前整目录并写入生效目录，仅对新会话生效，运行中的旧会话不受影响。',
         details: [`目标文件：${skill.filePath}`, `基准目录树：${proposal.baseTreeHash.slice(0, 10)}`],
         issues,
         blocking,
@@ -581,7 +698,7 @@ async function buildPreviewContext(
     const skillBlob = proposal.skillHash ? await store.blobs.get(proposal.skillHash) : null
     const skillText = skillBlob && skillBlob.encoding === 'utf8' ? skillBlob.data : null
     if (!staleReason && skillText === null) {
-      staleReason = '导入快照缺少 SKILL.md 内容，请丢弃后重新生成。'
+      staleReason = '导入快照缺少 SKILL.md 内容，请取消后刷新并重新导入。'
     }
     const issues = Array.isArray(proposal.issues) ? proposal.issues : []
     const blocking = blockingIssues(issues).length > 0
@@ -633,10 +750,10 @@ async function buildPreviewContext(
     const modeLabel = proposal.mode === 'symlink' ? '软链接' : '复制'
     const title = `共享技能：${source?.name ?? proposal.sourceId} → bot「${targetBot?.name ?? proposal.targetBotId}」（${modeLabel}）`
     if (!source) {
-      return emptyContext(title, '共享技能。', `找不到源技能 ${proposal.sourceId}，请丢弃此提案。`)
+      return emptyContext(title, '共享技能。', `找不到源技能 ${proposal.sourceId}，请取消后刷新并重新操作。`)
     }
     if (!targetBot) {
-      return emptyContext(title, '共享技能。', `找不到目标 bot ${proposal.targetBotId}，请丢弃此提案。`)
+      return emptyContext(title, '共享技能。', `找不到目标 bot ${proposal.targetBotId}，请取消后刷新并重新操作。`)
     }
     const sameBot = source.source === 'bot' && source.botId === targetBot.id
     const dest = path.join(targetBot.skillsDir, source.dirName)
@@ -700,7 +817,7 @@ async function buildPreviewContext(
       return emptyContext(
         `停用技能（${proposal.skillId}）`,
         '把技能目录移动到独立禁用目录 skills-disabled。',
-        '找不到目标技能（可能已被删除或移动），请丢弃此提案。'
+        '找不到目标技能（可能已被删除或移动），请取消后刷新并重新操作。'
       )
     }
     const title = `停用技能：${skill.name}（移动到禁用目录）`
@@ -743,7 +860,7 @@ async function buildPreviewContext(
       return emptyContext(
         `启用技能（${proposal.skillId}）`,
         '把技能从禁用目录移回生效目录。',
-        '找不到目标技能（可能已被删除或移动），请丢弃此提案。'
+        '找不到目标技能（可能已被删除或移动），请取消后刷新并重新操作。'
       )
     }
     const title = `启用技能：${skill.name}（移回生效目录）`
@@ -799,7 +916,7 @@ async function buildPreviewContext(
       return emptyContext(
         `删除技能（${proposal.skillId}）`,
         '把技能目录移入回收站。',
-        '找不到目标技能（可能已被删除或移动），请丢弃此提案。'
+        '找不到目标技能（可能已被删除或移动），请取消后刷新并重新操作。'
       )
     }
     const root = path.dirname(skill.dirPath)
@@ -831,7 +948,7 @@ async function buildPreviewContext(
       return emptyContext(
         `回退技能（${proposal.skillId}）`,
         '整目录还原到指定版本。',
-        '找不到目标技能（可能已被删除或移动），请丢弃此提案。'
+        '找不到目标技能（可能已被删除或移动），请取消后刷新并重新操作。'
       )
     }
     const versions = await loadStoredVersions(store, skill.id)
@@ -840,7 +957,7 @@ async function buildPreviewContext(
       return emptyContext(
         `回退技能：${skill.name}`,
         '整目录还原到指定版本。',
-        '找不到目标版本（历史可能已变化），请丢弃此提案。'
+        '找不到目标版本（历史可能已变化），请取消后刷新并重新操作。'
       )
     }
     await storeBlobsForFiles(store.blobs, skill.files, skill.contents)
@@ -884,6 +1001,283 @@ async function buildPreviewContext(
     }
   }
 
+  if (proposal.kind === 'session-commit') {
+    const skill = findSkill(scan, proposal.skillId)
+    const title = `完成修改会话：${skill?.name ?? proposal.skillId}（删除标记并记录 1 个版本）`
+    if (!skill) {
+      return emptyContext(
+        title,
+        '结束显式修改会话并记录版本。',
+        '找不到目标技能（可能已被删除或移动），请取消后刷新并重新操作。'
+      )
+    }
+    const stored = await loadStoredSession(store, skill.id)
+    if (!skill.sessionMarker.present && !(stored && stored.open)) {
+      return emptyContext(
+        title,
+        '结束显式修改会话并记录版本。',
+        '当前没有进行中的修改会话（标记文件已不存在），请取消后刷新并重新操作。'
+      )
+    }
+    const descriptor = sessionDescriptor({
+      author: skill.sessionMarker.author ?? stored?.author,
+      note: skill.sessionMarker.note ?? stored?.note
+    })
+    const versions = await loadStoredVersions(store, skill.id)
+    const last = versions[versions.length - 1]
+    await storeBlobsForFiles(store.blobs, skill.files, skill.contents)
+    if (!last) {
+      return {
+        summary: summarize({
+          title,
+          description:
+            '删除 .skill-edit.json 标记，并把当前整棵目录记为第一条版本（会话提交）；进行中的检查点会被清理。',
+          details: [
+            `会话：${descriptor}`,
+            `当前目录树：${skill.treeHash.slice(0, 10)}（${skill.files.length} 个文件）`,
+            '该技能此前没有任何版本：结束后直接记录为第一条版本。'
+          ],
+          issues: [],
+          blocking: false,
+          stale: false,
+          valid: true,
+          fileStats: { added: skill.files.length, modified: 0, removed: 0 },
+          hasFileChanges: true,
+          hasContentPreview: false
+        }),
+        filePage: (offset, limit) =>
+          buildFileChangePage({
+            fromFiles: [],
+            toFiles: skill.files,
+            blobs: store.blobs,
+            offset,
+            limit,
+            omitSkillDiff: true
+          }),
+        skillDiff: async () => buildSkillDiff('', skill.content)
+      }
+    }
+    if (last.treeHash === skill.treeHash) {
+      return {
+        summary: summarize({
+          title,
+          description: '内容与最新版本一致：发布后只删除标记并结束会话，不记录新版本。',
+          details: [
+            `会话：${descriptor}`,
+            `最新版本：v${versions.length}（${last.treeHash.slice(0, 10)}）`
+          ],
+          issues: [],
+          blocking: false,
+          stale: false,
+          valid: true,
+          fileStats: { added: 0, modified: 0, removed: 0 },
+          hasFileChanges: false,
+          hasContentPreview: false
+        })
+      }
+    }
+    const delta = diffTreeFiles(last.files, skill.files)
+    const lastText = (await readSkillText(store.blobs, last.files)).text ?? ''
+    return {
+      summary: summarize({
+        title,
+        description:
+          '删除 .skill-edit.json 标记，仅把最终净差异记录为 1 个版本（origin=session），并清理检查点与会话状态。',
+        details: [
+          `会话：${descriptor}`,
+          `最新版本：v${versions.length}（${last.treeHash.slice(0, 10)}）`,
+          `净差异：${delta.added.length + delta.modified.length + delta.removed.length} 个文件`
+        ],
+        issues: [],
+        blocking: false,
+        stale: false,
+        valid: true,
+        fileStats: {
+          added: delta.added.length,
+          modified: delta.modified.length,
+          removed: delta.removed.length
+        },
+        hasFileChanges: delta.added.length + delta.modified.length + delta.removed.length > 0,
+        hasContentPreview: false
+      }),
+      filePage: (offset, limit) =>
+        buildFileChangePage({
+          fromFiles: last.files,
+          toFiles: skill.files,
+          blobs: store.blobs,
+          offset,
+          limit,
+          omitSkillDiff: true
+        }),
+      skillDiff: async () => buildSkillDiff(lastText, skill.content)
+    }
+  }
+
+  if (proposal.kind === 'session-abandon') {
+    const skill = findSkill(scan, proposal.skillId)
+    const title = `放弃修改会话：${skill?.name ?? proposal.skillId}（删除标记并还原）`
+    if (!skill) {
+      return emptyContext(
+        title,
+        '放弃显式修改会话。',
+        '找不到目标技能（可能已被删除或移动），请取消后刷新并重新操作。'
+      )
+    }
+    const stored = await loadStoredSession(store, skill.id)
+    if (!skill.sessionMarker.present && !(stored && stored.open)) {
+      return emptyContext(
+        title,
+        '放弃显式修改会话。',
+        '当前没有进行中的修改会话（标记文件已不存在），请取消后刷新并重新操作。'
+      )
+    }
+    const descriptor = sessionDescriptor({
+      author: skill.sessionMarker.author ?? stored?.author,
+      note: skill.sessionMarker.note ?? stored?.note
+    })
+    const versions = await loadStoredVersions(store, skill.id)
+    const last = versions[versions.length - 1]
+    if (!last) {
+      return {
+        summary: summarize({
+          title,
+          description:
+            '删除 .skill-edit.json 标记并结束会话。该技能没有任何历史版本：保守处理，不删除、不还原、不记录任何文件。',
+          details: [
+            `会话：${descriptor}`,
+            '无历史版本：当前磁盘内容保留为未记录改动；如需留存可到「版本与变更」手动记录为新版本。'
+          ],
+          issues: [],
+          blocking: false,
+          stale: false,
+          valid: true,
+          fileStats: { added: 0, modified: 0, removed: 0 },
+          hasFileChanges: false,
+          hasContentPreview: false
+        })
+      }
+    }
+    const same = last.treeHash === skill.treeHash
+    if (same) {
+      return {
+        summary: summarize({
+          title,
+          description: `删除 .skill-edit.json 标记并结束会话；当前目录已与最新版本 v${versions.length} 一致，无需还原，不记录版本。`,
+          details: [`会话：${descriptor}`, `最新版本：v${versions.length}（${last.treeHash.slice(0, 10)}）`],
+          issues: [],
+          blocking: false,
+          stale: false,
+          valid: true,
+          fileStats: { added: 0, modified: 0, removed: 0 },
+          hasFileChanges: false,
+          hasContentPreview: false
+        })
+      }
+    }
+    await storeBlobsForFiles(store.blobs, skill.files, skill.contents)
+    const delta = diffTreeFiles(skill.files, last.files)
+    const lastText = (await readSkillText(store.blobs, last.files)).text ?? ''
+    return {
+      summary: summarize({
+        title,
+        description: `删除 .skill-edit.json 标记，并把整个技能目录还原到最新版本 v${versions.length}（放弃会话期间的修改，不新增版本）。`,
+        details: [
+          `会话：${descriptor}`,
+          `恢复到最新版本：v${versions.length}（${last.treeHash.slice(0, 10)}，${last.files.length} 个文件）`
+        ],
+        issues: [],
+        blocking: false,
+        stale: false,
+        valid: true,
+        fileStats: {
+          added: delta.added.length,
+          modified: delta.modified.length,
+          removed: delta.removed.length
+        },
+        hasFileChanges: delta.added.length + delta.modified.length + delta.removed.length > 0,
+        hasContentPreview: false
+      }),
+      filePage: (offset, limit) =>
+        buildFileChangePage({
+          fromFiles: skill.files,
+          toFiles: last.files,
+          blobs: store.blobs,
+          offset,
+          limit,
+          omitSkillDiff: true
+        }),
+      skillDiff: async () => buildSkillDiff(skill.content, lastText)
+    }
+  }
+
+  if (proposal.kind === 'checkpoint-restore') {
+    const skill = findSkill(scan, proposal.skillId)
+    const title = `恢复检查点：${skill?.name ?? proposal.skillId}（会话进行中）`
+    if (!skill) {
+      return emptyContext(
+        title,
+        '把技能目录恢复到当前修改会话的检查点。',
+        '找不到目标技能（可能已被删除或移动），请取消后刷新并重新操作。'
+      )
+    }
+    const stored = await loadStoredSession(store, skill.id)
+    if (!skill.sessionMarker.present || !stored || !stored.open) {
+      return emptyContext(
+        title,
+        '把技能目录恢复到当前修改会话的检查点。',
+        '当前没有进行中的修改会话（标记已消失），请取消后刷新并重新操作。'
+      )
+    }
+    const checkpoint = proposal.checkpoint
+    let snapshotFiles: TreeFile[] = []
+    let checkpointText = ''
+    try {
+      const snapshot = await loadSessionCheckpointSnapshot(store, checkpoint)
+      snapshotFiles = snapshot.files
+      const skillBlob = snapshot.contents[checkpoint.hash]
+      if (skillBlob && skillBlob.encoding === 'utf8') checkpointText = skillBlob.data
+      else checkpointText = (await readSkillText(store.blobs, snapshot.files)).text ?? ''
+    } catch (error) {
+      return emptyContext(title, '把技能目录恢复到当前修改会话的检查点。', errorMessage(error))
+    }
+    const same = skill.treeHash === checkpoint.treeHash
+    await storeBlobsForFiles(store.blobs, skill.files, skill.contents)
+    const delta = diffTreeFiles(skill.files, snapshotFiles)
+    return {
+      summary: summarize({
+        title,
+        description:
+          '把整个技能目录恢复到进行中会话的检查点内容（不记录版本、不删除 .skill-edit.json 标记，会话继续进行）。',
+        details: [
+          `检查点：${new Date(checkpoint.at).toISOString()} · ${checkpoint.fileCount} 个文件 · 目录树 ${checkpoint.treeHash.slice(0, 10)}`,
+          `当前目录树：${skill.treeHash.slice(0, 10)}`
+        ],
+        issues: [],
+        blocking: false,
+        stale: same,
+        staleReason: same ? '当前技能目录内容已与检查点一致，无需恢复。' : undefined,
+        valid: !same,
+        fileStats: {
+          added: delta.added.length,
+          modified: delta.modified.length,
+          removed: delta.removed.length
+        },
+        hasFileChanges: delta.added.length + delta.modified.length + delta.removed.length > 0,
+        hasContentPreview: false
+      }),
+      filePage: (offset, limit) =>
+        buildFileChangePage({
+          fromFiles: skill.files,
+          toFiles: snapshotFiles,
+          blobs: store.blobs,
+          offset,
+          limit,
+          omitSkillDiff: true
+        }),
+      skillDiff: async () => (same ? null : buildSkillDiff(skill.content, checkpointText))
+    }
+  }
+
   // restore
   const trash = await loadTrash(store)
   const entry = trash.find((item) => item.trashId === proposal.trashId)
@@ -891,7 +1285,7 @@ async function buildPreviewContext(
     return emptyContext(
       '恢复技能（从回收站）',
       '把回收站中的技能移回原位置。',
-      '回收站记录已不存在（可能已恢复或丢弃），请丢弃此提案。'
+      '回收站记录已不存在（可能已恢复或丢弃），请取消后刷新并重新操作。'
     )
   }
   const backupExists = Boolean(lstatSafe(entry.trashPath))
@@ -948,19 +1342,13 @@ export async function buildProposalSummaries(
   return out
 }
 
-/** Builds one bounded page of a proposal's full preview (file changes page + SKILL.md diff). */
-export async function getProposalPreviewPage(
+async function buildProposalPreviewPageFromProposal(
   config: RootConfig,
   store: StoreLike,
-  id: string,
+  proposal: Proposal,
   fileOffset?: number,
   fileLimit?: number
 ): Promise<ProposalPreviewPage> {
-  const list = await loadProposals(store)
-  const proposal = list.find((item) => item.id === id)
-  if (!proposal) {
-    throw new SkillPanelError('not_found', '找不到待发布提案（可能已发布或丢弃，请刷新）。')
-  }
   const scan = scanSkills(config)
   const context = await buildPreviewContext(config, store, scan, proposal)
   const limit = clampInt(fileLimit, 1, DIFF_PAGE_MAX, DIFF_PAGE_DEFAULT)
@@ -983,6 +1371,44 @@ export async function getProposalPreviewPage(
         }
       : {})
   }
+}
+
+/** Builds one bounded page of a proposal's full preview (file changes page + SKILL.md diff). */
+export async function getProposalPreviewPage(
+  config: RootConfig,
+  store: StoreLike,
+  id: string,
+  fileOffset?: number,
+  fileLimit?: number
+): Promise<ProposalPreviewPage> {
+  const list = await loadProposals(store)
+  const proposal = list.find((item) => item.id === id)
+  if (!proposal) {
+    throw new SkillPanelError('not_found', '找不到待发布提案（可能已发布或丢弃，请刷新）。')
+  }
+  return buildProposalPreviewPageFromProposal(config, store, proposal, fileOffset, fileLimit)
+}
+
+/** Preview page for an in-memory prepared direct operation (no proposal storage involved). */
+export async function getPreparedOperationPreviewPage(
+  config: RootConfig,
+  store: StoreLike,
+  proposal: Proposal,
+  fileOffset?: number,
+  fileLimit?: number
+): Promise<ProposalPreviewPage> {
+  return buildProposalPreviewPageFromProposal(config, store, proposal, fileOffset, fileLimit)
+}
+
+/** Re-validates an in-memory direct operation against the live directory right before execution. */
+export async function validatePreparedOperation(
+  config: RootConfig,
+  store: StoreLike,
+  proposal: Proposal
+): Promise<ProposalPreviewSummary> {
+  const scan = scanSkills(config)
+  const context = await buildPreviewContext(config, store, scan, proposal)
+  return context.summary
 }
 
 export function proposalSkillCounts(proposals: ProposalListItem[]): Map<string, number> {
@@ -1009,21 +1435,18 @@ export type PublishProposalResult = {
 }
 
 /**
- * Executes a proposal: re-validates preconditions on the live directory, snapshots the current
- * tree when needed, performs the change and records a version. Only then is the proposal removed.
+ * Runs the shared execution branch for an operation draft: fsops primitives validate and apply
+ * the change while recording versions and rolling back where supported. Used by both legacy
+ * proposal publishing and direct confirm-modal execution.
  */
-export async function publishProposal(
+export async function executePreparedOperation(
   config: RootConfig,
   store: StoreLike,
-  input: { id: string; note?: string },
+  proposal: Proposal,
+  noteInput: string | undefined,
   now: number
-): Promise<PublishProposalResult> {
-  const list = await loadProposals(store)
-  const proposal = list.find((item) => item.id === input.id)
-  if (!proposal) {
-    throw new SkillPanelError('not_found', '找不到待发布提案（可能已发布或丢弃，请刷新）。')
-  }
-  const note = ((input.note && input.note.trim() !== '' ? input.note : proposal.note) ?? '').trim()
+): Promise<OperationExecuteResult> {
+  const note = ((noteInput && noteInput.trim() !== '' ? noteInput : proposal.note) ?? '').trim()
   let versionId: string | undefined
   let backupVersionId: string | undefined
   let message = ''
@@ -1142,11 +1565,52 @@ export async function publishProposal(
     const result = await restoreTrash(config, store, proposal.trashId, now, note)
     versionId = result.version?.id
     message = `已恢复技能 ${result.skillId}`
+  } else if (proposal.kind === 'session-commit') {
+    const result = await commitSkillSession(config, store, proposal.skillId, note, now)
+    versionId = result.version?.id
+    message = result.message
+  } else if (proposal.kind === 'session-abandon') {
+    const result = await abandonSkillSession(config, store, proposal.skillId, now)
+    message = result.message
+  } else if (proposal.kind === 'checkpoint-restore') {
+    const result = await restoreSessionCheckpoint(
+      config,
+      store,
+      proposal.skillId,
+      proposal.checkpoint,
+      now
+    )
+    message = result.message
   }
 
+  return {
+    id: proposal.id,
+    kind: proposal.kind,
+    versionId,
+    backupVersionId,
+    message
+  }
+}
+
+/**
+ * Executes a legacy stored proposal: re-validates preconditions on the live directory, snapshots
+ * the current tree when needed, performs the change and records a version; only then removes it.
+ */
+export async function publishProposal(
+  config: RootConfig,
+  store: StoreLike,
+  input: { id: string; note?: string },
+  now: number
+): Promise<PublishProposalResult> {
+  const list = await loadProposals(store)
+  const proposal = list.find((item) => item.id === input.id)
+  if (!proposal) {
+    throw new SkillPanelError('not_found', '找不到待发布提案（可能已发布或丢弃，请刷新）。')
+  }
+  const result = await executePreparedOperation(config, store, proposal, input.note, now)
   await saveProposals(
     store,
     list.filter((item) => item.id !== proposal.id)
   )
-  return { proposal, versionId, backupVersionId, message }
+  return { proposal, ...result }
 }
